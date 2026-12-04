@@ -8,18 +8,26 @@ on the live charger, run by hand by the owner at a moment they choose.
 
 Commands:
 
-  discover     Read-only. Prints status, network info, the connector's full
+  discover     Read-only. Prints the raw GetChargingStationInfo and
+               GetNetworkInfo replies (passwords redacted), the connector's raw
                variable list, the current limit, and a GetVariables read of a
                few plausible OCPP variables, to reveal what is still unknown.
+               Paste its output back to the developers.
   test-limit   Sets the current limit to --amps N (6..--ceiling), watches the
                car's draw and the limit read-back, ALWAYS restores the original
-               limit, and prints a verdict: HOLDS, REVERTED, NO EFFECT,
-               INCONCLUSIVE (or SESSION ENDED if the car stopped/unplugged).
+               limit (and checks it read back), and prints a verdict: HOLDS,
+               NOT APPLIED, REVERTED, NO EFFECT, SESSION ENDED or INCONCLUSIVE.
   test-pause   The same with 0 A: does the draw go to ~0 with the session open?
   restore      Sets the current limit to --amps N. For manual recovery only.
 
+Once the test value has been sent, Ctrl-C, SIGTERM and SIGHUP all stop the
+test and restore the original limit; further signals during the restore are
+ignored ("still restoring, please wait"). If the restore fails, a RESTORE
+FAILED banner says how to put the limit back by hand, and the exit code is 3.
+
 The tool only ever calls the client's read methods and
-async_set_current_limit (the ChargerApi protocol below lists exactly those).
+async_set_current_limit (the ChargerApi protocol below lists exactly those;
+async_get_raw reads only GetChargingStationInfo and GetNetworkInfo).
 It never changes the charging mode, station info, network profile, and never
 resets or recovers the charger.
 
@@ -41,6 +49,8 @@ import enum
 import importlib
 import json
 import os
+import re
+import signal
 import sys
 import time
 import types
@@ -56,15 +66,35 @@ PACKAGE_DIR = Path(__file__).resolve().parent.parent / "custom_components" / "sw
 # The name the client package is loaded under, so its Home Assistant __init__.py never runs.
 STUB_PACKAGE = "swtch_switcher"
 
-MIN_AMPS = 6  # J1772 minimum; 0 is only used by test-pause
-DEFAULT_CEILING = 32
-HARDWARE_MAX_AMPS = 48  # the EVL007's highest DIP-switch setting
+
+def _load(module: str) -> types.ModuleType:
+    """Import one of the client package's modules without running its HA __init__.py."""
+    if STUB_PACKAGE not in sys.modules:
+        stub = types.ModuleType(STUB_PACKAGE)
+        stub.__path__ = [str(PACKAGE_DIR)]
+        sys.modules[STUB_PACKAGE] = stub
+    return importlib.import_module(f"{STUB_PACKAGE}.{module}")
+
+
+def load_api() -> types.ModuleType:
+    """Import the client module (api.py) without running the package's HA __init__.py."""
+    return _load("api")
+
+
+_const = _load("const")
+MIN_AMPS: int = _const.MIN_CURRENT  # J1772 minimum; 0 is only used by test-pause
+DEFAULT_CEILING: int = _const.DEFAULT_CURRENT_CEILING
+HARDWARE_MAX_AMPS: int = _const.HIGHEST_CURRENT_CEILING
 DRAWING_THRESHOLD = 1.0  # A: below this the car is not charging
 DROP_TOLERANCE = 0.5  # A: draw <= target + this counts as "dropped to the target"
 RESTORE_ATTEMPTS = 3
 RESTORE_RETRY_DELAY = 2.0  # seconds
 # Connector states that mean no session is running (lower-cased).
 IDLE_STATUSES = frozenset({"available", "idle", "finishing", "unavailable", "faulted"})
+# Signals that, once the test value is sent, stop the test and restore.
+RESTORE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Keys whose values discover never prints.
+SECRET_KEY = re.compile(r"pass|pwd|psk|secret|token|credential|cookie", re.IGNORECASE)
 
 # OCPP device-model variables worth a look in discover (component, variable).
 PLAUSIBLE_VARIABLES: tuple[tuple[str, str], ...] = (
@@ -97,6 +127,7 @@ class ChargerApi(Protocol):
     """The only client calls this tool may make."""
 
     async def async_get_status(self) -> ChargerStatus: ...
+    async def async_get_raw(self, endpoint: str) -> dict[str, Any]: ...
     async def async_get_network(self) -> NetworkStatus: ...
     async def async_get_current_limit(self) -> CurrentLimit: ...
     async def async_list_connector_variables(self) -> list[dict[str, Any]]: ...
@@ -106,17 +137,16 @@ class ChargerApi(Protocol):
     async def async_set_current_limit(self, amps: int) -> None: ...
 
 
-def load_api() -> types.ModuleType:
-    """Import the client module (api.py) without running the package's HA __init__.py."""
-    if STUB_PACKAGE not in sys.modules:
-        stub = types.ModuleType(STUB_PACKAGE)
-        stub.__path__ = [str(PACKAGE_DIR)]
-        sys.modules[STUB_PACKAGE] = stub
-    return importlib.import_module(f"{STUB_PACKAGE}.api")
-
-
 class RestoreFailed(Exception):
     """The original current limit could not be put back."""
+
+
+class Interrupted(Exception):
+    """A signal stopped the test (after the original limit was restored)."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
 
 
 # --------------------------------------------------------------------------- #
@@ -126,6 +156,7 @@ class RestoreFailed(Exception):
 
 class Verdict(enum.Enum):
     HOLDS = "HOLDS"
+    NOT_APPLIED = "NOT APPLIED"
     REVERTED = "REVERTED"
     NO_EFFECT = "NO EFFECT"
     INCONCLUSIVE = "INCONCLUSIVE"
@@ -165,21 +196,44 @@ def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Ver
         )
     if not samples:
         return Verdict.INCONCLUSIVE, "no readings were taken after setting the limit"
-    read_backs = [s.limit for s in samples if s.limit is not None]
-    changed = [value for value in read_backs if value != target]
-    if changed:
-        return Verdict.REVERTED, (
-            f"the limit read back as {changed[0]:g} A after being set to {target} A: "
-            "something (Swtch?) put its own value back"
-        )
-    if not read_backs:
+    known = [s for s in samples if s.limit is not None]
+    if not known:
         return Verdict.INCONCLUSIVE, "the limit could not be read back"
+    first = known[0].limit
+    if first != target:
+        return Verdict.NOT_APPLIED, (
+            f"the first read-back was {first:g} A, not {target} A: the charger never applied "
+            "the value or clamped it (to a firmware minimum or maximum?); nothing was seen "
+            "putting a value back"
+        )
+    if len(known) >= 2 and known[-1].limit != target and known[-2].limit != target:
+        moved = next(s for s in known if s.limit != target)
+        return Verdict.REVERTED, (
+            f"the limit read back as {target} A, then as {moved.limit:g} A from "
+            f"+{moved.elapsed:.0f}s on and stayed there: something (Swtch?) put its own "
+            "value back"
+        )
+    moved_away = [s for s in known if s.limit != target]
+    if moved_away:
+        m = moved_away[0]
+        return Verdict.INCONCLUSIVE, (
+            f"the limit read back as {m.limit:g} A at +{m.elapsed:.0f}s instead of {target} A, "
+            "but did not stay changed; watch longer"
+        )
     ended = [s for s in samples if not _session_open(s)]
     if ended:
-        s = ended[0]
+        e = ended[0]
+        status = (e.connector_status or "").strip().lower()
+        if e.occupied is False and status not in ("idle", "available"):
+            return Verdict.SESSION_ENDED, (
+                f"isOccupied went false at +{e.elapsed:.0f}s while the status stayed "
+                f"{e.connector_status!r}. isOccupied may mean 'charging' rather than "
+                "'plugged in' (unproven), so the session may or may not have ended: "
+                "check the Swtch app"
+            )
         return Verdict.SESSION_ENDED, (
-            f"the session closed at +{s.elapsed:.0f}s "
-            f"(status {s.connector_status!r}, plugged in: {s.occupied})"
+            f"the status went to {e.connector_status!r} (plugged in: {e.occupied}) at "
+            f"+{e.elapsed:.0f}s: the session appears to have ended; check the Swtch app"
         )
     final = samples[-1].current
     if final is None:
@@ -227,19 +281,7 @@ async def _sample(client: ChargerApi, elapsed: float) -> Sample:
     )
 
 
-async def _restore(client: ChargerApi, amps: int, out: Out, sleep: Sleep, host: str) -> None:
-    last: BaseException | None = None
-    for attempt in range(1, RESTORE_ATTEMPTS + 1):
-        try:
-            await client.async_set_current_limit(amps)
-            read_back = (await client.async_get_current_limit()).amps
-            out(f"Restored the current limit to {amps} A (read back: {_fmt(read_back, 'A')}).")
-            return
-        except Exception as err:  # any failure: retry, then shout
-            last = err
-            out(f"Restore attempt {attempt}/{RESTORE_ATTEMPTS} failed: {err}")
-            if attempt < RESTORE_ATTEMPTS:
-                await sleep(RESTORE_RETRY_DELAY)
+def _banner(out: Out, amps: int, host: str) -> None:
     bar = "!" * 72
     for text in (
         bar,
@@ -250,7 +292,86 @@ async def _restore(client: ChargerApi, amps: int, out: Out, sleep: Sleep, host: 
         bar,
     ):
         out(text)
-    raise RestoreFailed(f"could not restore the current limit to {amps} A: {last}")
+
+
+async def _restore(client: ChargerApi, amps: int, out: Out, sleep: Sleep, host: str) -> None:
+    """Write the original limit back and check it reads back; banner on any failure."""
+    try:
+        problem = "no attempt made"
+        for attempt in range(1, RESTORE_ATTEMPTS + 1):
+            try:
+                await client.async_set_current_limit(amps)
+                read_back = (await client.async_get_current_limit()).amps
+            except Exception as err:  # any failure: retry, then shout
+                problem = f"{type(err).__name__}: {err}"
+            else:
+                if read_back == amps:
+                    out(f"Restored the current limit to {amps} A (read back: {amps} A).")
+                    return
+                problem = f"the limit read back as {_fmt(read_back, 'A')}, not {amps} A"
+            out(f"Restore attempt {attempt}/{RESTORE_ATTEMPTS} failed: {problem}")
+            if attempt < RESTORE_ATTEMPTS:
+                await sleep(RESTORE_RETRY_DELAY)
+        raise RestoreFailed(f"could not restore the current limit to {amps} A: {problem}")
+    except BaseException:
+        _banner(out, amps, host)
+        raise
+
+
+async def _captured(awaitable: Awaitable[None]) -> BaseException | None:
+    """Run to completion in its own task, handing any exception back as a value.
+
+    A KeyboardInterrupt raised inside a separate task would otherwise escape
+    through the event loop itself instead of reaching the caller.
+    """
+    try:
+        await awaitable
+    except BaseException as err:
+        return err
+    return None
+
+
+class _SignalGuard:
+    """From the test write until the restore is done, signals restore instead of killing.
+
+    The first SIGINT / SIGTERM / SIGHUP cancels the test (whose finally block
+    restores); later ones are absorbed.
+    """
+
+    def __init__(self, out: Out) -> None:
+        self._out = out
+        self.received: int | None = None
+        self._task = asyncio.current_task()
+        self._loop = asyncio.get_running_loop()
+        self._previous: dict[int, Any] = {}
+
+    def __enter__(self) -> _SignalGuard:
+        for sig in RESTORE_SIGNALS:
+            previous = signal.getsignal(sig)
+            try:
+                self._loop.add_signal_handler(sig, self._handle, sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                continue  # not the main thread, or no signal support (Windows)
+            self._previous[sig] = previous
+        return self
+
+    def _handle(self, sig: int) -> None:
+        if self.received is None:
+            self.received = sig
+            self._out(
+                f"\nGot {signal.Signals(sig).name}: stopping the test and restoring the "
+                "original limit ..."
+            )
+            if self._task is not None:
+                self._task.cancel()
+        else:
+            self._out("Still restoring, please wait.")
+
+    def __exit__(self, *exc: object) -> None:
+        for sig, previous in self._previous.items():
+            self._loop.remove_signal_handler(sig)
+            if previous is not None:
+                signal.signal(sig, previous)
 
 
 async def run_override_test(
@@ -267,8 +388,9 @@ async def run_override_test(
 ) -> Verdict | None:
     """Set the limit to target (0 = pause), watch, restore, and judge.
 
-    Returns the verdict, or None if the owner declined. Always restores the
-    original limit once it was read; raises RestoreFailed if that fails.
+    Returns the verdict, or None if the owner declined. Once the test value is
+    sent, always restores the original limit; raises RestoreFailed if that
+    fails, and Interrupted (after restoring) if a signal stopped the test.
     """
     original = await client.async_get_current_limit()
     if original.amps is None:
@@ -277,7 +399,7 @@ async def run_override_test(
     if not original.writable:
         out("The charger reports MaxCurrent as ReadOnly; nothing to test.")
         return None
-    original_amps = int(original.amps)
+    original_amps = round(original.amps)
     status = await client.async_get_status()
     baseline = Sample(
         0.0, status.connector_status, status.occupied, status.current, status.voltage, original.amps
@@ -297,35 +419,50 @@ async def run_override_test(
 
     samples: list[Sample] = []
     interrupted = False
+    guard = _SignalGuard(out)
     try:
-        out(f"Setting the current limit to {target} A ...")
-        await client.async_set_current_limit(target)
-        start = time.monotonic()
-        while (elapsed := time.monotonic() - start) < watch:
-            await sleep(min(interval, max(watch - elapsed, 0.0)))
+        with guard:
             try:
-                sample = await _sample(client, time.monotonic() - start)
-            except Exception as err:  # one failed poll is not the end
-                out(f"{time.strftime('%H:%M:%S')}  poll failed: {err}")
-                continue
-            samples.append(sample)
-            out(_line(sample))
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        interrupted = True
-        out("Interrupted; restoring the original limit ...")
-        raise
-    finally:
-        # A fresh task, so a cancellation of this one cannot stop the restore.
-        restore = asyncio.ensure_future(_restore(client, original_amps, out, sleep, host))
-        try:
-            try:
-                await asyncio.shield(restore)
-            except asyncio.CancelledError:
-                await restore
-        finally:
-            verdict, reason = judge(target, baseline, samples)
-            prefix = "Partial verdict (interrupted)" if interrupted else "Verdict"
-            out(f"{prefix}: {verdict.value} — {reason}")
+                out(f"Setting the current limit to {target} A ...")
+                await client.async_set_current_limit(target)
+                start = time.monotonic()
+                while (elapsed := time.monotonic() - start) < watch:
+                    await sleep(min(interval, max(watch - elapsed, 0.0)))
+                    try:
+                        sample = await _sample(client, time.monotonic() - start)
+                    except Exception as err:  # one failed poll is not the end
+                        out(f"{time.strftime('%H:%M:%S')}  poll failed: {err}")
+                        continue
+                    samples.append(sample)
+                    out(_line(sample))
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                interrupted = True
+                if guard.received is None:
+                    out("Interrupted; restoring the original limit ...")
+                raise
+            finally:
+                # A task of its own, so a cancellation of this one cannot stop it.
+                restore = asyncio.ensure_future(
+                    _captured(_restore(client, original_amps, out, sleep, host))
+                )
+                try:
+                    try:
+                        error = await asyncio.shield(restore)
+                    except asyncio.CancelledError:
+                        error = await restore
+                    if error is not None:
+                        raise error
+                finally:
+                    verdict, reason = judge(target, baseline, samples)
+                    prefix = "Partial verdict (interrupted)" if interrupted else "Verdict"
+                    out(f"{prefix}: {verdict.value} — {reason}")
+    except asyncio.CancelledError:
+        if guard.received is None:
+            raise
+        task = asyncio.current_task()
+        if task is not None:
+            task.uncancel()
+        raise Interrupted(guard.received) from None
     return verdict
 
 
@@ -333,15 +470,35 @@ def _dump(value: Any) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False, default=str)
 
 
+def redact(value: Any) -> Any:
+    """A copy of a JSON value with password-ish fields replaced by "<redacted>"."""
+    if isinstance(value, dict):
+        return {
+            key: "<redacted>"
+            if SECRET_KEY.search(str(key)) and item not in (None, "")
+            else redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    return value
+
+
 async def discover(client: ChargerApi, *, out: Out = print) -> None:
-    """Read-only survey of what the charger exposes."""
+    """Read-only survey of what the charger exposes, safe to paste back."""
 
     async def section(title: str, read: Callable[[], Awaitable[Any]]) -> None:
         out(f"\n== {title} ==")
         try:
-            out(_dump(await read()))
+            out(_dump(redact(await read())))
         except Exception as err:  # report and carry on
             out(f"failed: {type(err).__name__}: {err}")
+
+    async def raw_status() -> Any:
+        return await client.async_get_raw("GetChargingStationInfo")
+
+    async def raw_network() -> Any:
+        return await client.async_get_raw("GetNetworkInfo")
 
     async def status() -> Any:
         reading = await client.async_get_status()
@@ -353,15 +510,19 @@ async def discover(client: ChargerApi, *, out: Out = print) -> None:
     async def limit() -> Any:
         return _as_dict(await client.async_get_current_limit())
 
-    await section("Status (GetChargingStationInfo)", status)
-    await section("Network (GetNetworkInfo)", network)
-    await section("Connector variables (ListComponents)", client.async_list_connector_variables)
+    await section("GetChargingStationInfo (raw data, passwords redacted)", raw_status)
+    await section("GetNetworkInfo (raw data, passwords redacted)", raw_network)
+    await section(
+        "Connector variables (ListComponents, raw)", client.async_list_connector_variables
+    )
+    await section("Status as the integration reads it", status)
+    await section("Network as the integration reads it", network)
     await section("Current limit (MaxCurrent)", limit)
     out("\n== OCPP variables (ocpp/GetVariables, one at a time) ==")
     for component, variable in PLAUSIBLE_VARIABLES:
         try:
             result = await client.async_get_variables([(component, variable)])
-            out(f"{component}.{variable}: {json.dumps(result, ensure_ascii=False)}")
+            out(f"{component}.{variable}: {json.dumps(redact(result), ensure_ascii=False)}")
         except Exception as err:  # report and carry on
             out(f"{component}.{variable}: failed: {type(err).__name__}: {err}")
 
@@ -457,6 +618,8 @@ async def _main(args: argparse.Namespace) -> int:
             return 0 if verdict is not None else 1
         except RestoreFailed:
             return 3
+        except Interrupted as err:
+            return 128 + err.signum
         except charger_error as err:
             print(f"Error: {err}", file=sys.stderr)
             return 1

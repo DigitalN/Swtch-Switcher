@@ -149,7 +149,7 @@ def main() -> int:
         print(f"    link encrypted:  {encrypted}  ({'wss:// — harder to relay' if encrypted else 'ws:// — relay is feasible'})")
     elif summary["auth_required"]:
         print("    backend address: could not read without a login.")
-        print("      Option A: the Swtch EV community integration (which you are reusing) reads this.")
+        print("      Option A: the read-only Swtch EV community integration reads this.")
         print("      Option B: open the charger's web UI in a browser and read the OCPP server")
         print("                address from its network settings page.")
     else:

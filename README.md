@@ -25,11 +25,12 @@ One device per charger, with:
 | --- | --- |
 | Charging status, current, voltage, power | Live readings |
 | Meter energy, session energy | Lifetime kWh, and kWh since the car was plugged in |
-| Current limit (number) | 6 A up to your DIP-switch ceiling (32 A by default; set it in the options) |
+| Current limit (number) | 6 A up to your DIP-switch ceiling (32 A by default; set it in the options). While paused it shows, and sets, the limit charging will resume at |
 | Pause (switch) | Holds the charger at 0 A with the session still open; turning it off restores the previous limit |
-| Charger link, link status | Whether the integration can reach and log in to the charger: `connected`, `auth_failed`, `unreachable` or `api_error`. Always available — alert on these |
+| Link, link status | Whether the integration can reach and log in to the charger: `connected`, `auth_failed`, `unreachable` or `api_error` (the charger answered in a shape the integration doesn't recognise, or the current limit can't be read — what a Swtch firmware change looks like). Always available — alert on these |
 | Swtch network | Whether the charger's own link to Swtch is up (what keeps rewards paying) |
-| Plugged in, firmware, charging mode | Diagnostics |
+| Plugged in | Whether a car is connected (read from a firmware flag whose exact meaning the prototype confirms) |
+| Firmware, charging mode | Diagnostics. Charging mode should always read `ocpp`; anything else means the charger has left the Swtch network's control |
 
 There is **no stop button yet**: the firmware has no known local call that ends
 a session. Automations (schedules, time-of-use, solar) are yours to build in
@@ -63,7 +64,10 @@ logs the integration out for a moment; it logs back in by itself.
 
 `tools/prototype_override.py` is the go/no-go test from the plan. Run it from a
 computer on the same network as the charger, at a moment you choose, with the
-car plugged in and charging for the `test-*` commands. It needs Python 3.13+
+car plugged in and charging for the `test-*` commands. If the integration is
+already installed, disable it first (Settings → Devices & services →
+Swtch-Switcher → ⋮ → Disable): the charger allows one login at a time, so the
+two would keep logging each other out. It needs Python 3.13+
 with `aiohttp` and `cryptography`:
 
 ```bash
@@ -90,9 +94,11 @@ Then the same for pause (0 A):
 ```
 
 Each test ends with a verdict: **HOLDS** means local control works under Swtch;
-**REVERTED** means Swtch stamped its own value back, which reopens
-[ADR 0002](docs/adr/0002-control-through-the-local-api.md); NO EFFECT,
-INCONCLUSIVE and SESSION ENDED explain themselves. If putting the original limit
+**REVERTED** means the limit took, then Swtch stamped its own value back, which reopens
+[ADR 0002](docs/adr/0002-control-through-the-local-api.md); **NOT APPLIED**
+means the charger never took the value (or clamped it), which points at the
+firmware rather than Swtch. NO EFFECT, INCONCLUSIVE and SESSION ENDED explain
+themselves. If putting the original limit
 back ever fails, the tool says so loudly; `restore --amps N` sets the limit by
 hand. Please share the output of `discover` too: it lists the connector's
 settings, which is where a stop call would be found.

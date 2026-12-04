@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -24,6 +25,15 @@ from .ha_helpers import HOST, SERIAL, FakeCharger, make_entry, patch_charger
 def charger() -> Iterator[FakeCharger]:
     with patch_charger() as charger:
         yield charger
+
+
+def suggested_values(result: Any) -> dict[str, Any]:
+    """The values a form pre-fills, by field."""
+    return {
+        str(key): key.description["suggested_value"]
+        for key in result["data_schema"].schema
+        if key.description and "suggested_value" in key.description
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -86,16 +96,19 @@ async def test_user_step_shows_why_the_charger_could_not_be_added(
     assert kwargs["password"] == "secret"
 
 
-async def test_user_step_aborts_when_the_charger_is_already_added(
+async def test_user_step_aborts_when_the_charger_is_already_added_and_updates_its_address(
     hass: HomeAssistant, charger: FakeCharger
 ) -> None:
-    make_entry(data={"host": "192.0.2.99"}).add_to_hass(hass)
+    entry = make_entry(data={"host": "192.0.2.99", "username": "owner", "password": "secret"})
+    entry.add_to_hass(hass)
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
 
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"host": HOST})
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+    # Re-adding after a DHCP move fixes the address and keeps the login.
+    assert entry.data == {"host": HOST, "username": "owner", "password": "secret"}
 
 
 async def test_user_step_refuses_a_charger_that_reports_no_serial(
@@ -118,9 +131,16 @@ async def test_reconfigure_moves_the_charger_to_its_new_address(
     result = await entry.start_reconfigure_flow(hass)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "reconfigure"
+    # The form starts from the current settings, so changing only the host
+    # keeps the login.
+    assert suggested_values(result) == {
+        "host": HOST,
+        "username": "owner",
+        "password": "secret",
+    }
 
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"host": "192.0.2.77"}
+        result["flow_id"], {"host": "192.0.2.77", "username": "owner", "password": "secret"}
     )
 
     assert result["type"] is FlowResultType.ABORT
@@ -129,6 +149,55 @@ async def test_reconfigure_moves_the_charger_to_its_new_address(
     args, kwargs = charger.constructed[-1]
     assert "192.0.2.77" in args
     assert kwargs["username"] == "owner"
+
+
+async def test_reconfigure_fixes_a_wrong_login(hass: HomeAssistant, charger: FakeCharger) -> None:
+    entry = make_entry(data={"host": HOST, "username": "owner", "password": "wrong"})
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": HOST, "username": "owner", "password": "right"}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data == {"host": HOST, "username": "owner", "password": "right"}
+    _, kwargs = charger.constructed[-1]
+    assert kwargs["password"] == "right"
+
+
+async def test_reconfigure_with_a_blank_login_goes_back_to_the_factory_account(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    entry = make_entry(data={"host": HOST, "username": "owner", "password": "secret"})
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": HOST, "username": "", "password": ""}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert entry.data == {"host": HOST}
+    _, kwargs = charger.constructed[-1]
+    assert kwargs["username"] is None
+    assert kwargs["password"] is None
+
+
+async def test_reconfigure_shows_a_refused_login(hass: HomeAssistant, charger: FakeCharger) -> None:
+    entry = make_entry()
+    entry.add_to_hass(hass)
+    charger.error = ChargerAuthError("login refused")
+    result = await entry.start_reconfigure_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": HOST, "username": "owner", "password": "wrong"}
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "invalid_auth"}
+    assert entry.data == {"host": HOST}
 
 
 async def test_reconfigure_refuses_a_different_charger(
@@ -178,24 +247,24 @@ async def test_options_set_scan_interval_and_hardware_ceiling_and_reload(
     assert result["type"] is FlowResultType.FORM
     schema = result["data_schema"]
     assert schema is not None
-    assert schema({}) == {"scan_interval": 30, "max_current": 32}
+    assert schema({}) == {"scan_interval": 30, "current_ceiling": 32}
 
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"scan_interval": 60, "max_current": 24}
+        result["flow_id"], {"scan_interval": 60, "current_ceiling": 24}
     )
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options == {"scan_interval": 60, "max_current": 24}
+    assert entry.options == {"scan_interval": 60, "current_ceiling": 24}
     assert no_setup.call_count == 2  # reloaded with the new options
 
 
 @pytest.mark.parametrize(
     "options",
     [
-        {"scan_interval": 5, "max_current": 32},
-        {"scan_interval": 30, "max_current": 5},
-        {"scan_interval": 30, "max_current": 49},
+        {"scan_interval": 5, "current_ceiling": 32},
+        {"scan_interval": 30, "current_ceiling": 5},
+        {"scan_interval": 30, "current_ceiling": 49},
     ],
 )
 async def test_options_refuse_values_out_of_range(

@@ -59,7 +59,7 @@ async def set_limit(hass: HomeAssistant, amps: float) -> None:
 async def test_shows_and_sets_the_chargers_current_limit(
     hass: HomeAssistant, charger: FakeCharger
 ) -> None:
-    await setup_entry(hass, make_entry(options={"max_current": 24}))
+    await setup_entry(hass, make_entry(options={"current_ceiling": 24}))
 
     state = hass.states.get(CURRENT_LIMIT)
     assert state.state == "16.0"

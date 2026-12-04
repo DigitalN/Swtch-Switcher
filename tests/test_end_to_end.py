@@ -32,7 +32,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.swtch_switcher.const import DOMAIN, NAME
 
-from .fake_charger import FORBIDDEN_ENDPOINTS, FakeCharger
+from .fake_charger import FakeCharger
 
 LINK_STATUS = "sensor.swtch_charger_link_status"
 LINK = "binary_sensor.swtch_charger_link"
@@ -49,11 +49,10 @@ MAX_CURRENT_ITEM = {
 @pytest.fixture
 async def charger(hass: HomeAssistant, socket_enabled: None) -> AsyncIterator[FakeCharger]:
     """The fake charger, serving on 127.0.0.1. Fails the test if the integration
-    ever calls an endpoint it must not."""
+    makes any request outside the allowlist or writes anything but MaxCurrent."""
     async with FakeCharger() as charger:
         yield charger
-        forbidden = [r for r in charger.requests if r.split(" ", 1)[1] in FORBIDDEN_ENDPOINTS]
-        assert not forbidden, f"forbidden endpoints called: {forbidden}"
+        assert charger.violations == []
 
 
 async def add_charger(hass: HomeAssistant, data: dict[str, Any]) -> ConfigEntry:

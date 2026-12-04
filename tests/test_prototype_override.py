@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import signal
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -12,7 +14,7 @@ from typing import Any
 import aiohttp
 import pytest
 
-from tests.fake_charger import FORBIDDEN_ENDPOINTS, FakeCharger
+from tests.fake_charger import FakeCharger
 
 TOOL_PATH = Path(__file__).resolve().parent.parent / "tools" / "prototype_override.py"
 
@@ -60,9 +62,38 @@ def test_limit_holds_when_draw_drops_and_read_back_stays() -> None:
     assert tool.judge(16, BASELINE, samples)[0] is Verdict.HOLDS
 
 
-def test_limit_reverted_when_read_back_changes() -> None:
-    samples = [sample(16.0, 16), sample(31.0, 32)]
-    assert tool.judge(16, BASELINE, samples)[0] is Verdict.REVERTED
+def test_reverted_when_read_back_matched_then_stayed_changed() -> None:
+    samples = [sample(16.0, 16), sample(31.0, 32), sample(31.2, 32)]
+    verdict, reason = tool.judge(16, BASELINE, samples)
+    assert verdict is Verdict.REVERTED
+    assert "32" in reason
+
+
+def test_never_applied_when_the_first_read_back_already_differs() -> None:
+    samples = [sample(31.0, 32), sample(31.2, 32)]
+    assert tool.judge(16, BASELINE, samples)[0] is Verdict.NOT_APPLIED
+
+
+def test_firmware_clamp_of_pause_is_not_applied_not_reverted() -> None:
+    samples = [sample(6.1, 6), sample(6.0, 6)]
+    verdict, reason = tool.judge(0, BASELINE, samples)
+    assert verdict is Verdict.NOT_APPLIED
+    assert "clamp" in reason
+    assert "Swtch" not in reason
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        [16, 16, 32],  # changed only on the last sample
+        [16, 32, 16],  # flickered back
+    ],
+)
+def test_read_back_that_changed_but_did_not_stay_changed_is_inconclusive(
+    limits: list[int],
+) -> None:
+    samples = [sample(16.0, limit) for limit in limits]
+    assert tool.judge(16, BASELINE, samples)[0] is Verdict.INCONCLUSIVE
 
 
 def test_no_effect_when_read_back_holds_but_draw_does_not_drop() -> None:
@@ -114,7 +145,16 @@ def test_pause_with_draw_still_flowing_is_no_effect() -> None:
 
 
 def test_pause_reverted() -> None:
-    assert tool.judge(0, BASELINE, [sample(31.0, 32)])[0] is Verdict.REVERTED
+    samples = [sample(0.0, 0), sample(31.0, 32), sample(31.0, 32)]
+    assert tool.judge(0, BASELINE, samples)[0] is Verdict.REVERTED
+
+
+def test_occupied_false_while_still_charging_names_the_doubt() -> None:
+    samples = [sample(0.0, 0, status="Charging", occupied=False)]
+    verdict, reason = tool.judge(0, BASELINE, samples)
+    assert verdict is Verdict.SESSION_ENDED
+    assert "isOccupied" in reason
+    assert "Swtch app" in reason
 
 
 # --- end to end against the fake ---------------------------------------------------- #
@@ -130,15 +170,11 @@ async def session(socket_enabled: None) -> AsyncIterator[aiohttp.ClientSession]:
 async def charger(socket_enabled: None) -> AsyncIterator[FakeCharger]:
     async with FakeCharger() as charger:
         yield charger
+        assert charger.violations == []
 
 
 def _client(session: aiohttp.ClientSession, charger: FakeCharger) -> Any:
     return tool.load_api().ChargerClient(session, charger.host, timeout=5)
-
-
-def _never_called_forbidden(charger: FakeCharger) -> None:
-    called = {r.split(" ", 1)[1] for r in charger.requests}
-    assert not called & FORBIDDEN_ENDPOINTS
 
 
 async def test_test_limit_end_to_end_holds_and_restores(
@@ -153,7 +189,6 @@ async def test_test_limit_end_to_end_holds_and_restores(
     assert [w["attributeValue"] for w in charger.writes] == [16, 32]
     assert charger.max_current == 32
     assert any("HOLDS" in line for line in lines)
-    _never_called_forbidden(charger)
 
 
 async def test_test_pause_end_to_end(session: aiohttp.ClientSession, charger: FakeCharger) -> None:
@@ -219,6 +254,63 @@ async def test_failed_restore_prints_manual_recovery(
     assert any(line.startswith("Verdict:") for line in lines)
 
 
+async def test_restore_whose_read_back_does_not_match_is_a_failed_restore(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    lines: list[str] = []
+
+    async def sleep(_: float) -> None:
+        charger.ignore_writes = True  # writes are "Accepted" but nothing changes
+
+    with pytest.raises(tool.RestoreFailed):
+        await tool.run_override_test(
+            _client(session, charger),
+            16,
+            watch=0.02,
+            interval=0.01,
+            out=lines.append,
+            yes=True,
+            sleep=sleep,
+        )
+    text = "\n".join(lines)
+    assert "read back as 16 A, not 32 A" in text
+    assert "RESTORE FAILED" in text
+    assert [w["attributeValue"] for w in charger.writes] == [16] + [32] * 3
+
+
+async def test_original_limit_is_rounded_not_truncated(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.max_current = 31.6
+    await tool.run_override_test(
+        _client(session, charger), 16, watch=0.02, interval=0.01, out=lambda _: None, yes=True
+    )
+    assert charger.writes[-1]["attributeValue"] == 32
+
+
+async def test_restore_survives_a_keyboard_interrupt_during_the_restore(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    lines: list[str] = []
+    client = _client(session, charger)
+    real_set = client.async_set_current_limit
+    calls = 0
+
+    async def set_with_interrupt(amps: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the first restore attempt
+            raise KeyboardInterrupt
+        await real_set(amps)
+
+    client.async_set_current_limit = set_with_interrupt
+    with pytest.raises(KeyboardInterrupt):
+        await tool.run_override_test(
+            client, 0, watch=0.02, interval=0.01, out=lines.append, yes=True
+        )
+    assert "RESTORE FAILED" in "\n".join(lines)  # the banner always prints
+
+
 async def test_declined_confirmation_changes_nothing(
     session: aiohttp.ClientSession, charger: FakeCharger
 ) -> None:
@@ -248,8 +340,13 @@ async def test_discover_is_read_only_and_lists_variables(
     assert "StopSession" in text
     assert "MaxCurrent" in text
     assert "wss://entry.swtchenergy.com" in text
+    assert '"isOcppOnline": true' in text  # the raw profile, keys as they arrive
+    assert '"Meter": "29826600.00"' in text  # the raw csInfo
+    assert "hunter2-wifi" not in text
+    assert '"passwd": "<redacted>"' in text
+    assert charger.token is not None and charger.token not in text
+    assert charger.password not in text
     assert charger.writes == []
-    _never_called_forbidden(charger)
 
 
 @pytest.mark.parametrize(
@@ -277,3 +374,68 @@ def test_cli_refuses_out_of_range_amps(argv: list[str]) -> None:
 )
 def test_cli_accepts_in_range_amps(argv: list[str]) -> None:
     assert tool.parse_args(argv).amps == int(argv[4])
+
+
+# --- signals, against the real CLI in a subprocess ---------------------------------- #
+
+
+async def _start_tool(charger: FakeCharger, *args: str) -> asyncio.subprocess.Process:
+    """Run the CLI against the fake; return once the test write has reached it."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(TOOL_PATH),
+        "--host",
+        charger.host,
+        "--timeout",
+        "5",
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    for _ in range(1000):
+        if charger.writes:
+            return proc
+        await asyncio.sleep(0.02)
+    proc.kill()
+    await proc.wait()
+    raise AssertionError("the tool never wrote the test value")
+
+
+async def _finish(proc: asyncio.subprocess.Process) -> str:
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(), 30)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    return stdout.decode()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
+async def test_a_signal_after_the_test_write_restores(
+    charger: FakeCharger, signum: signal.Signals
+) -> None:
+    proc = await _start_tool(charger, "test-pause", "--watch", "60", "--interval", "0.05", "--yes")
+    assert charger.max_current == 0
+    proc.send_signal(signum)
+    output = await _finish(proc)
+
+    assert charger.max_current == 32, output
+    assert [w["attributeValue"] for w in charger.writes] == [0, 32]
+    assert "Restored the current limit to 32 A" in output
+    assert "verdict" in output.lower()
+    assert proc.returncode == 128 + signum
+
+
+async def test_double_ctrl_c_still_restores(charger: FakeCharger) -> None:
+    proc = await _start_tool(charger, "test-pause", "--watch", "60", "--interval", "0.05", "--yes")
+    charger.delay = 0.4  # make the restore slow enough for a second Ctrl-C to land in it
+    proc.send_signal(signal.SIGINT)
+    await asyncio.sleep(0.6)
+    proc.send_signal(signal.SIGINT)
+    output = await _finish(proc)
+
+    assert charger.max_current == 32, output
+    assert "still restoring, please wait" in output.lower()
+    assert "Restored the current limit to 32 A" in output
+    assert proc.returncode == 130

@@ -56,3 +56,12 @@ reopened.
   (currently 32 A). Raising that is a physical change and out of scope.
 - If the prototype shows local commands do not hold under OCPP mode, the fallback
   relay — or reopening the car route rejected in ADR 0001 — comes back into play.
+
+## Note, 2026-12-04 (fact corrected, decision unchanged)
+
+A closer read of the firmware's own UI code ([protocol.md](../protocol.md))
+showed that the current limit is the connector's `MaxCurrent` variable, set
+through `ocpp/SetVariables`, not a field of `SetChargingStationInfo`, which
+edits the device's identity. `SetChargingMode` switches between OCPP and local
+authorisation; leaving OCPP takes Swtch out of authorising sessions, so the
+controller never changes the charging mode. Neither call is used.

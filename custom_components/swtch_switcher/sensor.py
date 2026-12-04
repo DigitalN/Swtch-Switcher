@@ -91,6 +91,10 @@ SENSORS: tuple[SwtchSensorDescription, ...] = (
 )
 
 
+# Coordinator-based: entities never poll on their own.
+PARALLEL_UPDATES = 0
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: SwtchConfigEntry,

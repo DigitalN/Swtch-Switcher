@@ -23,11 +23,12 @@ from .api import (
     ChargerUnreachable,
 )
 from .const import (
-    CONF_MAX_CURRENT,
+    CONF_CURRENT_CEILING,
     CONF_SCAN_INTERVAL,
-    DEFAULT_MAX_CURRENT,
+    DEFAULT_CURRENT_CEILING,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    MIN_CURRENT,
 )
 from .models import ChargerStatus, CurrentLimit, NetworkStatus
 
@@ -106,7 +107,6 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         self.client = client
         # None until the first poll has finished.
         self.link_state: LinkState | None = None
-        self._limit_unreadable = False
         # The limit charging resumes at after a pause; see resume_current.
         self._resume_current: int | None = None
         self._store = resume_store(hass, entry)
@@ -126,20 +126,20 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         return limit.amps
 
     @property
-    def max_current(self) -> int:
+    def current_ceiling(self) -> int:
         """The DIP-switch hardware ceiling from the options, in A."""
-        return int(self.config_entry.options.get(CONF_MAX_CURRENT, DEFAULT_MAX_CURRENT))
+        return int(self.config_entry.options.get(CONF_CURRENT_CEILING, DEFAULT_CURRENT_CEILING))
 
     @property
     def resume_current(self) -> int:
         """The limit charging resumes at after a pause, in A.
 
-        The last nonzero limit read from or written to the charger; the
-        hardware ceiling if none was ever seen.
+        The last nonzero limit read from or written to the charger (the
+        hardware ceiling if none was ever seen), kept within what a car can
+        take and the ceiling, which the owner may have lowered since.
         """
-        if self._resume_current is None:
-            return self.max_current
-        return self._resume_current
+        amps = self.current_ceiling if self._resume_current is None else self._resume_current
+        return max(MIN_CURRENT, min(amps, self.current_ceiling))
 
     async def async_load_resume_current(self) -> None:
         """Load the resume current remembered before a restart."""
@@ -186,32 +186,32 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         try:
             status = await self.client.async_get_status()
             network = await self.client.async_get_network()
-            limit = await self._async_read_limit()
+            limit, limit_error = await self._async_read_limit()
         except ChargerError as err:
-            self._set_link_state(_link_state_for(err), err)
-            raise UpdateFailed(f"Could not read the charger: {err}") from err
-        self._set_link_state(LinkState.CONNECTED)
+            state = _link_state_for(err)
+            # Home Assistant logs this message for the first failed poll in a
+            # row; _set_link_state reports a change of reason after that.
+            self._set_link_state(state, err, poll_failed=True)
+            raise UpdateFailed(f"Charger link is {state.value}: {err}") from err
+        if limit_error is None:
+            self._set_link_state(LinkState.CONNECTED)
+        else:
+            # Monitoring still works, but control is gone: the health
+            # entities must say so, or the owner's alert never fires.
+            self._set_link_state(LinkState.API_ERROR, limit_error)
         self._update_device(status)
         if limit is not None and (amps := round(limit.amps or 0)):
             await self.async_set_resume_current(amps)
         return SwtchData(status=status, network=network, limit=limit)
 
-    async def _async_read_limit(self) -> CurrentLimit | None:
+    async def _async_read_limit(
+        self,
+    ) -> tuple[CurrentLimit, None] | tuple[None, ChargerProtocolError]:
         """Read the current limit; a charger that will not say is tolerated."""
         try:
-            limit = await self.client.async_get_current_limit()
+            return await self.client.async_get_current_limit(), None
         except ChargerProtocolError as err:
-            if not self._limit_unreadable:
-                _LOGGER.warning(
-                    "The charger did not give its current limit, so it cannot be set or paused: %s",
-                    err,
-                )
-                self._limit_unreadable = True
-            return None
-        if self._limit_unreadable:
-            _LOGGER.info("The charger gives its current limit again")
-            self._limit_unreadable = False
-        return limit
+            return None, err
 
     def _update_device(self, status: ChargerStatus) -> None:
         """Keep the device's model and firmware in step with the charger.
@@ -233,18 +233,30 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         if (model, firmware) != (device.model, device.sw_version):
             registry.async_update_device(device.id, model=model, sw_version=firmware)
 
-    def _set_link_state(self, state: LinkState, err: ChargerError | None = None) -> None:
+    def _set_link_state(
+        self, state: LinkState, err: ChargerError | None = None, *, poll_failed: bool = False
+    ) -> None:
+        """Record the link state; log each change once and tell the link entities.
+
+        Home Assistant itself logs, and tells entities about, a change between
+        a good poll and a failed one ("Error fetching ...", "... recovered").
+        Every other change is reported here.
+        """
         previous = self.link_state
         if state == previous:
             return
         self.link_state = state
-        if state is LinkState.CONNECTED:
-            if previous is not None:
-                _LOGGER.info("Charger link restored")
-        else:
-            _LOGGER.warning("Charger link is now %s: %s", state.value, err)
-            if not self.last_update_success:
-                # Home Assistant only tells entities about a failed poll when
-                # the previous one succeeded; the link entities need to hear
-                # about a change from one failure to another too.
+        previous_poll_failed = not self.last_update_success
+        if poll_failed:
+            if previous_poll_failed:
+                _LOGGER.warning("Charger link is %s: %s", state.value, err)
                 self.async_update_listeners()
+        elif state is LinkState.API_ERROR:
+            _LOGGER.warning(
+                "Charger link is %s: the charger did not give its current limit,"
+                " so it cannot be set or paused: %s",
+                state.value,
+                err,
+            )
+        elif previous is LinkState.API_ERROR and not previous_poll_failed:
+            _LOGGER.info("Charger link is %s: the current limit can be read again", state.value)

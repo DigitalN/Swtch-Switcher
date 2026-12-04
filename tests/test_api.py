@@ -33,6 +33,7 @@ async def session(socket_enabled: None) -> AsyncIterator[aiohttp.ClientSession]:
 async def charger(socket_enabled: None) -> AsyncIterator[FakeCharger]:
     async with FakeCharger() as charger:
         yield charger
+        assert charger.violations == []
 
 
 @pytest.fixture
@@ -607,3 +608,113 @@ async def test_errors_and_logs_never_contain_password_or_token(
     text = "\n".join(messages) + "\n" + caplog.text
     for secret in secrets_seen:
         assert secret not in text
+
+
+# --- review round 1 -------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("key", ["isOcppOnline", "is_ocpp_online"])
+async def test_swtch_link_is_read_in_either_spelling(
+    client: ChargerClient, charger: FakeCharger, key: str
+) -> None:
+    # The live reply says isOcppOnline; the firmware's own page JS reads is_ocpp_online.
+    charger.network_profile = {"ocppCsmsUrl": "wss://x", key: False}
+    assert (await client.async_get_network()).ocpp_online is False
+
+
+async def test_max_current_is_matched_case_insensitively_and_written_as_listed(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.max_current_name = "maxCurrent"
+
+    limit = await client.async_get_current_limit()
+    await client.async_set_current_limit(10)
+
+    assert limit == CurrentLimit(
+        amps=32.0, attribute_type="Actual", writable=True, variable_name="maxCurrent"
+    )
+    assert charger.writes[-1]["variable"] == {"name": "maxCurrent"}
+    assert charger.max_current == 10
+
+
+async def test_refused_logins_reread_the_web_ui_at_most_every_10_minutes(
+    session: aiohttp.ClientSession, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    client = ChargerClient(session, charger.host, password=charger.password, timeout=5)
+    await client.async_get_status()
+    charger.password = "changed-elsewhere"
+    charger.invalidate_token()
+
+    for _ in range(5):
+        with pytest.raises(ChargerAuthError):
+            await client.async_get_status()
+
+    assert charger.webui_fetches == 2  # the first fetch, then one re-read
+    assert charger.login_attempts == 1 + 5
+
+    freezer.tick(601)
+    with pytest.raises(ChargerAuthError):
+        await client.async_get_status()
+    assert charger.webui_fetches == 3
+
+
+async def test_firmware_update_soon_after_a_reread_still_heals_after_10_minutes(
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    await client.async_get_status()
+    charger.rotate()
+    await client.async_get_status()  # heals at once: no re-read yet
+    charger.rotate(password="Again!")
+    with pytest.raises(ChargerAuthError, match="re-read"):
+        await client.async_get_status()  # throttled
+    freezer.tick(601)
+    await client.async_get_status()
+    assert charger.webui_fetches == 3
+
+
+@pytest.mark.parametrize("skew", [-7200, -3600])
+async def test_token_exp_in_the_past_by_our_clock_is_ignored(
+    client: ChargerClient, charger: FakeCharger, skew: float
+) -> None:
+    charger.clock_skew = skew  # the charger's clock runs behind ours
+    for _ in range(3):
+        await client.async_get_status()
+    assert charger.login_count == 1
+
+
+@pytest.mark.parametrize("mode", ["bearer", "cookie"])
+async def test_token_goes_as_bearer_header_and_portal_token_cookie(
+    client: ChargerClient, charger: FakeCharger, mode: str
+) -> None:
+    charger.auth_mode = mode
+    await client.async_get_status()
+    await client.async_get_current_limit()
+    assert charger.unauthorized_count == 0
+
+
+async def test_the_fake_records_requests_outside_the_allowlist(
+    session: aiohttp.ClientSession, socket_enabled: None
+) -> None:
+    async with FakeCharger() as charger:
+        async with session.post(f"http://{charger.host}/api/SetChargingMode", data="{}"):
+            pass
+        client = ChargerClient(session, charger.host, timeout=5)
+        await client.async_get_status()
+        assert charger.violations == ["POST /api/SetChargingMode"]
+
+
+async def test_raw_reads_return_the_data_section_as_sent(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    status = await client.async_get_raw("GetChargingStationInfo")
+    network = await client.async_get_raw("GetNetworkInfo")
+    assert status["csInfo"]["evses"][0]["connectors"][0]["Meter"] == "29826600.00"
+    assert network["info"]["profile"]["isOcppOnline"] is True
+
+
+async def test_raw_reads_are_limited_to_the_two_get_endpoints(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    with pytest.raises(ValueError):
+        await client.async_get_raw("SetChargingMode")
+    assert charger.requests == []
