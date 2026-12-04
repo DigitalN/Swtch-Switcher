@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests, types and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: requirements_test.txt
+
+      - name: Install test dependencies
+        run: uv venv .venv && uv pip install --python .venv/bin/python -r requirements_test.txt
+
+      - name: Tests (against the in-process fake charger)
+        run: .venv/bin/python -m pytest -q
+
+      - name: Types (mypy --strict)
+        run: .venv/bin/mypy
+
+      - name: Lint
+        run: .venv/bin/ruff check
+
+      - name: Format
+        run: .venv/bin/ruff format --check
+
+  hassfest:
+    name: Home Assistant manifest check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: home-assistant/actions/hassfest@master
