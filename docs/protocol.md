@@ -131,10 +131,26 @@ Responses are **not** encrypted.
 - `POST /api/ListComponents` [F] with `{"name": "connector", "evse": {"connectorId": 1, "id": 1}}`
   → `data.components[0].variables` = a list of variables, each with at least
   `name`, `value`, `mutability` (`"ReadOnly"` or writable) and `attrType`.
-  The UI labels the variable **`MaxCurrent`** "Limit Current (A)", matching the
-  name case-insensitively and writing back the name the charger listed; the
-  client does the same. The full variable list is **Unknown** until read from
-  a live charger.
+  The UI labels a variable named `MaxCurrent` (matched case-insensitively)
+  "Limit Current (A)" and lets the user edit every variable that isn't
+  `ReadOnly`.
+
+  [L] On the owner's charger (v1.3.57.1, DIP switch at 32 A, read 2026-12-04
+  with a car charging at 31.6 A) the connector's variables are:
+
+  | Variable | Value | Mutability | Meaning |
+  | --- | --- | --- | --- |
+  | `ConnectorType` | `J1772` | ReadWrite | option list NACS / J1772 / J1772NTC |
+  | `MaxHardCurrent` | 32 | ReadOnly | the DIP-switch hardware ceiling |
+  | `MaxSoftCurrent` | 48 | ReadOnly | **Inference**: the model's highest rating |
+  | `MaxCurrent` | 32 | ReadOnly | **Inference**: the limit in effect, the lowest of the others |
+  | **`RealCurrentLimit`** | 48 | **ReadWrite** | the settable current limit; also an OCPP 1.6 configuration key (`ocpp16key`), so Swtch can read and change it too |
+  | `QRCodeURL`, `EVSEID` | empty | ReadWrite | display settings, hidden in the UI |
+
+  So `MaxCurrent` is **not** settable on this charger: the current limit is
+  `RealCurrentLimit`, and `MaxCurrent` is read back to see what is in effect.
+  The client writes `RealCurrentLimit`, and falls back to `MaxCurrent` only on
+  a charger that lists no `RealCurrentLimit`.
 - `POST /api/ocpp/GetVariables` [F] with
   `{"getVariableData": [{"component": {"name": "..."}, "variable": {"name": "..."}}]}`
   → `data.getVariableResult` = list of `{component, variable, attributeValue, attributeStatus, attributeType?}`.
@@ -147,7 +163,7 @@ Responses are **not** encrypted.
   {"setVariableData": [{
      "attributeType": "<attrType from ListComponents>",
      "attributeValue": 16,
-     "variable": {"name": "MaxCurrent"},
+     "variable": {"name": "RealCurrentLimit"},
      "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}}}]}
   ```
 
@@ -158,7 +174,7 @@ Responses are **not** encrypted.
   (**Inference** for this firmware); the client follows it. This is
   what the firmware's own "Connector → Limit Current (A)" screen sends; it is
   **not** `SetChargingStationInfo`. The screen sends every writable connector
-  variable in one batch; the client sends only `MaxCurrent`. Whether the
+  variable in one batch; the client sends only `RealCurrentLimit`. Whether the
   charger accepts a batch of one is **Unknown** until the prototype runs.
 - `POST /api/SetChargingStationInfo` with `{"csInfo": {...whole csInfo...}}`
   edits the device identity (name, vendor, model, serial) and charging mode.
@@ -182,10 +198,18 @@ Login, QueryOtaStatus, Recover, SetChargingMode, SetChargingStationInfo,
 SetHotspot, SetIfaceMetric, SetNetworkProfile, SetSimConfig, SetWifiConfig,
 ocpp/GetVariables, ocpp/Reset, ocpp/SetVariables, user/ChangePassword.
 
-- **Pause** — **Inference**: set `MaxCurrent` to 0 (the OCPP way to suspend a
+- **Pause** — **Inference**: set `RealCurrentLimit` to 0 (the OCPP way to suspend a
   session is a 0 A limit; the session stays open), and restore the previous
   limit to resume. Whether the firmware accepts 0 is **Unknown**; the
   prototype tests it.
-- **Stop** (end the session) — **Unknown**. No local call is known. The
-  prototype's `discover` command lists the connector's variables, which may
-  reveal one. Until then the integration ships no stop button.
+- **Stop** (end the session) — **Unknown**. No local call is known, and the
+  connector has no availability variable [L]. A lead: OCPP 2.0.1-style
+  `ChargingStation.Available` reads `true` (and `AvailabilityState`
+  `Available`) through `ocpp/GetVariables` [L]; whether setting it ends a
+  session, and what Swtch sees if it does, is **Unknown**. Until a stop call is
+  proven the integration ships no stop button.
+
+[L] Other device-model variables read on 2026-12-04: `SmartChargingCtrlr.Enabled`
+`true`, `TxCtrlr.StopTxOnEVSideDisconnect` `true`,
+`AuthCtrlr.AuthorizeRemoteStart` `false`, `OCPPCommCtrlr.HeartbeatInterval` 60.
+`ConnectorCtrlr.Enabled` / `Available` and `EVSE.*` answer `UnknownComponent`.

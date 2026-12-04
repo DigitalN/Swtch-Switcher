@@ -169,48 +169,93 @@ async def test_network_parsing_is_tolerant(client: ChargerClient, charger: FakeC
 # --- connector variables -------------------------------------------------------- #
 
 
-async def test_current_limit_read(client: ChargerClient, charger: FakeCharger) -> None:
-    charger.max_current = 24
+async def test_current_limit_is_real_current_limit_with_effective_and_ceiling(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    # As on the live charger: RealCurrentLimit 48 (settable), DIP switch 32,
+    # MaxCurrent = min(32, 48) = 32 in effect.
     assert await client.async_get_current_limit() == CurrentLimit(
-        amps=24.0, attribute_type="Actual", writable=True
+        amps=48.0,
+        attribute_type="Actual",
+        writable=True,
+        variable_name="RealCurrentLimit",
+        effective_amps=32.0,
+        hardware_ceiling=32.0,
     )
+
+
+async def test_effective_limit_follows_a_lower_setting(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.real_current_limit = 16
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.effective_amps, limit.hardware_ceiling) == (16.0, 16.0, 32.0)
 
 
 async def test_read_only_current_limit_is_not_writable(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_mutability = "ReadOnly"
-    charger.max_current_attr_type = None
-    assert await client.async_get_current_limit() == CurrentLimit(
-        amps=32.0, attribute_type=None, writable=False
-    )
+    charger.limit_mutability = "ReadOnly"
+    charger.limit_attr_type = None
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.attribute_type, limit.writable) == (48.0, None, False)
 
 
-async def test_missing_current_limit_is_a_protocol_error(
+async def test_firmware_without_real_current_limit_falls_back_to_max_current(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
+    charger.has_real_current_limit = False
+    charger.max_current_mutability = "ReadWrite"
+    charger.legacy_max_current = 24
+    assert await client.async_get_current_limit() == CurrentLimit(
+        amps=24.0,
+        attribute_type="Actual",
+        writable=True,
+        variable_name="MaxCurrent",
+        effective_amps=24.0,
+        hardware_ceiling=32.0,
+    )
+
+    await client.async_set_current_limit(10)
+
+    assert charger.writes[-1]["variable"] == {"name": "MaxCurrent"}
+    assert charger.legacy_max_current == 10
+    charger.violations.clear()  # the fake's allowlist is the live firmware's
+
+
+async def test_no_limit_variable_at_all_is_a_protocol_error(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.has_real_current_limit = False
     charger.has_max_current = False
-    with pytest.raises(ChargerProtocolError, match="MaxCurrent"):
+    with pytest.raises(ChargerProtocolError, match="neither RealCurrentLimit nor MaxCurrent"):
         await client.async_get_current_limit()
 
 
 async def test_unparsable_current_limit_value_is_none(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
+    charger.has_real_current_limit = False
     charger.has_max_current = False
-    charger.extra_variables = [{"name": "MaxCurrent", "value": "", "mutability": "ReadWrite"}]
-    assert await client.async_get_current_limit() == CurrentLimit(
-        amps=None, attribute_type=None, writable=True
-    )
+    charger.extra_variables = [{"name": "RealCurrentLimit", "value": "", "mutability": "ReadWrite"}]
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.effective_amps, limit.writable) == (None, None, True)
 
 
 async def test_list_connector_variables_returns_the_raw_list(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
     charger.extra_variables = [{"name": "Foo", "value": "1", "mutability": "ReadWrite"}]
-    assert await client.async_list_connector_variables() == [
-        {"name": "MaxCurrent", "value": "32", "mutability": "ReadWrite", "attrType": "Actual"},
-        {"name": "Foo", "value": "1", "mutability": "ReadWrite"},
+    variables = await client.async_list_connector_variables()
+    assert [(v["name"], v["value"], v["mutability"]) for v in variables] == [
+        ("ConnectorType", "J1772", "ReadWrite"),
+        ("MaxHardCurrent", "32", "ReadOnly"),
+        ("QRCodeURL", "", "ReadWrite"),
+        ("EVSEID", "", "ReadWrite"),
+        ("RealCurrentLimit", "48", "ReadWrite"),
+        ("MaxCurrent", "32", "ReadOnly"),
+        ("MaxSoftCurrent", "48", "ReadOnly"),
+        ("Foo", "1", "ReadWrite"),
     ]
 
 
@@ -257,18 +302,27 @@ async def test_set_current_limit_sends_the_firmware_body(
         {
             "attributeType": "Actual",
             "attributeValue": 16,
-            "variable": {"name": "MaxCurrent"},
+            "variable": {"name": "RealCurrentLimit"},
             "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}},
         }
     ]
-    assert (await client.async_get_current_limit()).amps == 16.0
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.effective_amps) == (16.0, 16.0)
     assert "POST /api/ocpp/SetVariables" in charger.requests
+
+
+async def test_setting_above_the_dip_switch_leaves_the_effective_limit_at_the_ceiling(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    await client.async_set_current_limit(40)
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.effective_amps) == (40.0, 32.0)
 
 
 async def test_set_uses_the_attr_type_from_the_last_read(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_attr_type = "Target"
+    charger.limit_attr_type = "Target"
     await client.async_get_current_limit()
     reads_before = charger.requests.count("POST /api/ListComponents")
 
@@ -281,7 +335,7 @@ async def test_set_uses_the_attr_type_from_the_last_read(
 async def test_set_omits_attr_type_when_unknown(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_attr_type = None
+    charger.limit_attr_type = None
     await client.async_set_current_limit(8)
     assert "attributeType" not in charger.writes[-1]
     assert charger.max_current == 8
@@ -301,21 +355,21 @@ async def test_negative_amps_is_a_value_error_before_any_request(
     assert charger.requests == []
 
 
-@pytest.mark.parametrize("amps", [33, 0])
+@pytest.mark.parametrize("amps", [49, 0])
 async def test_rejected_write_raises_command_rejected(
     client: ChargerClient, charger: FakeCharger, amps: int
 ) -> None:
     charger.accept_zero = False
-    with pytest.raises(ChargerCommandRejected, match="Rejected"):
+    with pytest.raises(ChargerCommandRejected, match=r"RealCurrentLimit = .* Rejected"):
         await client.async_set_current_limit(amps)
-    assert charger.max_current == 32
+    assert charger.real_current_limit == 48
 
 
 async def test_read_only_limit_is_rejected_without_writing(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_mutability = "ReadOnly"
-    with pytest.raises(ChargerCommandRejected, match="ReadOnly"):
+    charger.limit_mutability = "ReadOnly"
+    with pytest.raises(ChargerCommandRejected, match="RealCurrentLimit variable as ReadOnly"):
         await client.async_set_current_limit(10)
     assert charger.writes == []
 
@@ -323,9 +377,9 @@ async def test_read_only_limit_is_rejected_without_writing(
 async def test_limit_that_became_writable_is_read_again(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_mutability = "ReadOnly"
+    charger.limit_mutability = "ReadOnly"
     await client.async_get_current_limit()
-    charger.max_current_mutability = "ReadWrite"
+    charger.limit_mutability = "ReadWrite"
     await client.async_set_current_limit(10)
     assert charger.max_current == 10
 
@@ -622,19 +676,29 @@ async def test_swtch_link_is_read_in_either_spelling(
     assert (await client.async_get_network()).ocpp_online is False
 
 
-async def test_max_current_is_matched_case_insensitively_and_written_as_listed(
+async def test_limit_is_matched_case_insensitively_and_written_as_listed(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_name = "maxCurrent"
+    charger.limit_name = "realCurrentLimit"
 
     limit = await client.async_get_current_limit()
     await client.async_set_current_limit(10)
 
-    assert limit == CurrentLimit(
-        amps=32.0, attribute_type="Actual", writable=True, variable_name="maxCurrent"
-    )
-    assert charger.writes[-1]["variable"] == {"name": "maxCurrent"}
-    assert charger.max_current == 10
+    assert limit.variable_name == "realCurrentLimit"
+    assert charger.writes[-1]["variable"] == {"name": "realCurrentLimit"}
+    assert charger.real_current_limit == 10
+
+
+async def test_the_fake_flags_a_write_to_max_current(
+    session: aiohttp.ClientSession, socket_enabled: None
+) -> None:
+    async with FakeCharger() as charger:
+        charger.has_real_current_limit = False
+        charger.max_current_mutability = "ReadWrite"
+        client = ChargerClient(session, charger.host, timeout=5)
+        await client.async_set_current_limit(10)
+        assert len(charger.violations) == 1
+        assert "MaxCurrent" in charger.violations[0]
 
 
 async def test_refused_logins_reread_the_web_ui_at_most_every_10_minutes(

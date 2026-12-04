@@ -39,9 +39,9 @@ LINK = "binary_sensor.swtch_charger_link"
 CURRENT_LIMIT = "number.swtch_charger_current_limit"
 PAUSE = "switch.swtch_charger_pause"
 
-MAX_CURRENT_ITEM = {
+LIMIT_ITEM = {
     "attributeType": "Actual",
-    "variable": {"name": "MaxCurrent"},
+    "variable": {"name": "RealCurrentLimit"},
     "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}},
 }
 
@@ -49,7 +49,7 @@ MAX_CURRENT_ITEM = {
 @pytest.fixture
 async def charger(hass: HomeAssistant, socket_enabled: None) -> AsyncIterator[FakeCharger]:
     """The fake charger, serving on 127.0.0.1. Fails the test if the integration
-    makes any request outside the allowlist or writes anything but MaxCurrent."""
+    makes any request outside the allowlist or writes anything but RealCurrentLimit."""
     async with FakeCharger() as charger:
         yield charger
         assert charger.violations == []
@@ -120,7 +120,7 @@ async def test_add_the_charger_and_read_it_live(
     assert float(value("sensor.swtch_charger_session_energy")) == pytest.approx(7.5)
 
 
-async def test_setting_the_current_limit_writes_max_current(
+async def test_setting_the_current_limit_writes_real_current_limit(
     hass: HomeAssistant, charger: FakeCharger
 ) -> None:
     entry = await add_charger(hass, {"host": charger.host})
@@ -132,7 +132,7 @@ async def test_setting_the_current_limit_writes_max_current(
         blocking=True,
     )
 
-    assert charger.writes == [{**MAX_CURRENT_ITEM, "attributeValue": 20}]
+    assert charger.writes == [{**LIMIT_ITEM, "attributeValue": 20}]
     assert charger.max_current == 20
     assert float(hass.states.get(CURRENT_LIMIT).state) == 20
     assert float(hass.states.get("sensor.swtch_charger_current").state) == 20  # capped
