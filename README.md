@@ -25,7 +25,7 @@ One device per charger, with:
 | --- | --- |
 | Charging status, current, voltage, power | Live readings |
 | Meter energy, session energy | Lifetime kWh, and kWh since the car was plugged in |
-| Current limit (number) | 6 A up to your DIP-switch ceiling (32 A by default; set it in the options). While paused it shows, and sets, the limit charging will resume at |
+| Current limit (number) | 6 A up to your DIP-switch setting in 1 A steps. The top is read from the charger itself, so it follows the switch if you ever change it. While paused it shows, and sets, the limit charging will resume at |
 | Pause (switch) | Holds the charger at 0 A with the session still open; turning it off restores the previous limit |
 | Link, link status | Whether the integration can reach and log in to the charger: `connected`, `auth_failed`, `unreachable` or `api_error` (the charger answered in a shape the integration doesn't recognise, or the current limit can't be read — what a Swtch firmware change looks like). Always available — alert on these |
 | Swtch network | Whether the charger's own link to Swtch is up (what keeps rewards paying) |

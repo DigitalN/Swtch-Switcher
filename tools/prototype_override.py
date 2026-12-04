@@ -21,6 +21,13 @@ Commands:
                and checks it read back, and prints a verdict: HOLDS, NOT
                APPLIED, REVERTED, NO EFFECT, SESSION ENDED or INCONCLUSIVE.
   test-pause   The same with 0 A: does the draw go to ~0 with the session open?
+  test-floor   Steps the limit down through --steps (default 10,8,7,6,5,4,3,2,1,0;
+               values under 6 A on purpose), holding each --hold s, to find the
+               lowest setting at which the car still charges; a step the
+               charger rejects is recorded and skipped. Then restores the
+               original exactly (same guarantees as test-limit) and watches
+               --resume-watch s for the car to draw again. Prints a table and
+               "Floor: ...". Exit code 4 if the car did not resume.
   restore      Sets the current limit to --amps N. For manual recovery only.
 
 Once the test value has been sent, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT all
@@ -526,23 +533,66 @@ async def run_override_test(
             return None
 
     samples: list[Sample] = []
-    interrupted = False
+    verdict = Verdict.INCONCLUSIVE
+
+    async def work() -> None:
+        out(f"Setting {name} to {target} A ...")
+        await client.async_set_current_limit(target)
+        start = time.monotonic()
+        while (elapsed := time.monotonic() - start) < watch:
+            await sleep(min(interval, max(watch - elapsed, 0.0)))
+            try:
+                sample = await _sample(client, time.monotonic() - start)
+            except Exception as err:  # one failed poll is not the end
+                out(f"{time.strftime('%H:%M:%S')}  poll failed: {err}")
+                continue
+            samples.append(sample)
+            out(_line(sample))
+
+    def report(interrupted: bool) -> None:
+        nonlocal verdict
+        verdict, reason = judge(target, baseline, samples)
+        prefix = "Partial verdict (interrupted)" if interrupted else "Verdict"
+        out(f"{prefix}: {verdict.value} — {reason}")
+
+    await _change_then_restore(
+        client,
+        original_amps,
+        out=out,
+        sleep=sleep,
+        host=host,
+        restore_window=restore_window,
+        work=work,
+        report=report,
+    )
+    return verdict
+
+
+async def _change_then_restore(
+    client: ChargerApi,
+    original_amps: int,
+    *,
+    out: Out,
+    sleep: Sleep,
+    host: str,
+    restore_window: float,
+    work: Callable[[], Awaitable[None]],
+    report: Callable[[bool], None],
+) -> None:
+    """Run work() (which changes the limit), then ALWAYS restore the original.
+
+    Signals are guarded from before work() starts until the restore is done;
+    the restore runs in a task of its own and is verified by read-back.
+    report(interrupted) runs after the restore, whatever happened. Raises
+    RestoreFailed if the restore failed, Interrupted (after restoring) if a
+    signal stopped the work.
+    """
     guard = _SignalGuard(out)
+    interrupted = False
     try:
         with guard:
             try:
-                out(f"Setting {name} to {target} A ...")
-                await client.async_set_current_limit(target)
-                start = time.monotonic()
-                while (elapsed := time.monotonic() - start) < watch:
-                    await sleep(min(interval, max(watch - elapsed, 0.0)))
-                    try:
-                        sample = await _sample(client, time.monotonic() - start)
-                    except Exception as err:  # one failed poll is not the end
-                        out(f"{time.strftime('%H:%M:%S')}  poll failed: {err}")
-                        continue
-                    samples.append(sample)
-                    out(_line(sample))
+                await work()
             except (KeyboardInterrupt, asyncio.CancelledError):
                 interrupted = True
                 if guard.received is None:
@@ -561,9 +611,7 @@ async def run_override_test(
                     if error is not None:
                         raise error
                 finally:
-                    verdict, reason = judge(target, baseline, samples)
-                    prefix = "Partial verdict (interrupted)" if interrupted else "Verdict"
-                    out(f"{prefix}: {verdict.value} — {reason}")
+                    report(interrupted)
     except asyncio.CancelledError:
         if guard.received is None:
             raise
@@ -571,7 +619,222 @@ async def run_override_test(
         if task is not None:
             task.uncancel()
         raise Interrupted(guard.received) from None
-    return verdict
+
+
+# --------------------------------------------------------------------------- #
+# test-floor                                                                  #
+# --------------------------------------------------------------------------- #
+
+DEFAULT_FLOOR_STEPS = (10, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+FLOOR_CHARGING_TOLERANCE = 1.5  # A: draw up to step + this still counts as CHARGING
+
+
+@dataclass
+class FloorStep:
+    """One step of test-floor: the value written and what followed."""
+
+    amps: int
+    accepted: bool
+    samples: list[Sample]
+
+
+@dataclass
+class FloorResult:
+    steps: list[FloorStep]
+    resumed: tuple[float, float] | None  # (A drawn, seconds after the restore), or None
+
+
+def floor_verdict(step: FloorStep) -> str:
+    """What one step showed, judged from its last sample."""
+    if not step.accepted:
+        return "REJECTED"
+    if not step.samples:
+        return "NO DATA"
+    end = step.samples[-1]
+    if not _session_open(end):
+        return "SESSION ENDED"
+    if end.current is None:
+        return "NO DATA"
+    if end.current < DRAWING_THRESHOLD:
+        return "STOPPED"
+    if end.current <= step.amps + FLOOR_CHARGING_TOLERANCE:
+        return "CHARGING"
+    return "CHARGING ABOVE SETTING"
+
+
+def floor_summary(steps: Sequence[FloorStep]) -> list[str]:
+    """The end-of-run table, the floor line and any footnote."""
+    lines = [
+        f"{'amps':>4} | {'accepted':<8} | {'read-back':>9} | {'draw end (min)':>16} | "
+        f"{'status at end':<14} | verdict"
+    ]
+    doubts: list[str] = []
+    for step in steps:
+        end = step.samples[-1] if step.samples else None
+        draws = [s.current for s in step.samples if s.current is not None]
+        draw = "-"
+        if end is not None and draws:
+            draw = f"{_fmt(end.current, 'A')} ({min(draws):g} A)"
+        read_back = _fmt(end.limit, "A") if end is not None else "-"
+        status = (end.connector_status or "?") if end is not None else "-"
+        lines.append(
+            f"{step.amps:>4} | {'yes' if step.accepted else 'NO':<8} | {read_back:>9} | "
+            f"{draw:>16} | {status:<14} | {floor_verdict(step)}"
+        )
+        if (
+            end is not None
+            and end.occupied is False
+            and (end.connector_status or "").strip().lower() not in ("idle", "available")
+        ):
+            doubts.append(f"{step.amps} A")
+    charged = [s.amps for s in steps if floor_verdict(s) == "CHARGING"]
+    if charged:
+        lines.append(f"Floor: lowest step that still charged = {min(charged)} A")
+    else:
+        lines.append("Floor: no step still charged")
+    if doubts:
+        lines.append(
+            f"Note: at {', '.join(doubts)} isOccupied went false while the status was not "
+            "idle/available; it may mean 'not charging' rather than 'unplugged' (unproven)."
+        )
+    return lines
+
+
+def floor_exit_code(result: FloorResult) -> int:
+    """0 if the car resumed after the restore, 4 if it did not."""
+    return 0 if result.resumed is not None else 4
+
+
+async def _watch_resume(
+    client: ChargerApi, watch: float, interval: float, out: Out, sleep: Sleep
+) -> tuple[float, float] | None:
+    """Poll until the car draws more than DRAWING_THRESHOLD, for up to watch seconds."""
+    start = time.monotonic()
+    while True:
+        elapsed = time.monotonic() - start
+        try:
+            status = await client.async_get_status()
+        except Exception as err:  # one failed poll is not the end
+            out(f"{time.strftime('%H:%M:%S')}  resume watch: poll failed: {err}")
+        else:
+            out(
+                f"{time.strftime('%H:%M:%S')}  resume watch +{elapsed:5.1f}s  "
+                f"status={status.connector_status or '?'}  current={_fmt(status.current, 'A')}"
+            )
+            if status.current is not None and status.current > DRAWING_THRESHOLD:
+                return status.current, elapsed
+        if time.monotonic() - start >= watch:
+            return None
+        await sleep(min(interval, max(watch - (time.monotonic() - start), 0.0)))
+
+
+async def run_floor_test(
+    client: ChargerApi,
+    steps: Sequence[int],
+    *,
+    hold: float,
+    interval: float,
+    resume_watch: float,
+    out: Out = safe_print,
+    yes: bool = False,
+    confirm: Confirm | None = None,
+    sleep: Sleep = asyncio.sleep,
+    host: str = "<charger-ip>",
+    restore_window: float = RESTORE_WINDOW,
+) -> FloorResult | None:
+    """Step the limit down through steps, hold each, restore, and watch the car resume.
+
+    Steps below the J1772 minimum are allowed on purpose: finding the floor is
+    the point. A step the charger rejects is recorded and skipped. Returns
+    None if the owner declined; raises RestoreFailed / Interrupted like
+    run_override_test.
+    """
+    out = _never_raise(out)
+    rejected_error: type[Exception] = load_api().ChargerCommandRejected
+    original = await client.async_get_current_limit()
+    if original.amps is None:
+        out("Cannot read the current limit; refusing to change anything.")
+        return None
+    if not original.writable:
+        out(f"The charger reports {original.variable_name} as ReadOnly; nothing to test.")
+        return None
+    original_amps = round(original.amps)
+    name = original.variable_name
+    status = await client.async_get_status()
+    baseline = Sample(
+        0.0,
+        status.connector_status,
+        status.occupied,
+        status.current,
+        status.voltage,
+        original.amps,
+        original.max_current_amps,
+    )
+    out(f"Before: {_line(baseline)}")
+    if baseline.current is None or baseline.current < DRAWING_THRESHOLD:
+        out("Warning: the car is not drawing current now, so the steps will show little.")
+
+    prompt = (
+        f"This will step {name} on the charger at {host} through "
+        f"{', '.join(map(str, steps))} A ({hold:g} s each; values under {MIN_CURRENT} A are "
+        f"outside J1772 and may stop the session), then restore {name} to {original_amps} A "
+        f"and watch {resume_watch:g} s for the car to resume. Type 'yes' to continue: "
+    )
+    if not yes:
+        asked = confirm or (lambda text: input(text).strip().lower() == "yes")
+        if not asked(prompt):
+            out("Not confirmed; nothing changed.")
+            return None
+
+    done: list[FloorStep] = []
+
+    async def work() -> None:
+        for amps in steps:
+            out(f"Step {amps} A: setting {name} ...")
+            try:
+                await client.async_set_current_limit(amps)
+            except rejected_error as err:
+                out(f"Step {amps} A: REJECTED by the charger ({err})")
+                done.append(FloorStep(amps, False, []))
+                continue
+            current = FloorStep(amps, True, [])
+            done.append(current)
+            start = time.monotonic()
+            while (elapsed := time.monotonic() - start) < hold:
+                await sleep(min(interval, max(hold - elapsed, 0.0)))
+                try:
+                    sample = await _sample(client, time.monotonic() - start)
+                except Exception as err:  # one failed poll is not the end
+                    out(f"{time.strftime('%H:%M:%S')}  poll failed: {err}")
+                    continue
+                current.samples.append(sample)
+                out(f"step={amps:>2} A  {_line(sample)}")
+
+    def report(interrupted: bool) -> None:
+        if interrupted:
+            out("Partial results (interrupted):")
+        for line in floor_summary(done):
+            out(line)
+
+    await _change_then_restore(
+        client,
+        original_amps,
+        out=out,
+        sleep=sleep,
+        host=host,
+        restore_window=restore_window,
+        work=work,
+        report=report,
+    )
+    resumed = await _watch_resume(client, resume_watch, interval, out, sleep)
+    if resumed is not None:
+        out(f"Car resumed after restore: yes ({resumed[0]:g} A after {resumed[1]:.0f}s)")
+    else:
+        out(
+            f"Car resumed after restore: NO — the car did not resume within {resume_watch:g}s; "
+            "start charging from the car or replug"
+        )
+    return FloorResult(done, resumed)
 
 
 def _dump(value: Any) -> str:
@@ -646,6 +909,17 @@ def _as_dict(reading: object) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 
+def _steps(text: str) -> list[int]:
+    """argparse type for --steps: comma-separated whole amps."""
+    try:
+        steps = [int(part) for part in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a comma-separated list of amps: {text!r}") from None
+    if not steps or any(amps < 0 for amps in steps):
+        raise argparse.ArgumentTypeError("steps must be whole amps, 0 or more")
+    return steps
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Go/no-go prototype: does a local current limit hold on the Swtch charger?"
@@ -686,10 +960,42 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     test_pause = commands.add_parser("test-pause", help="set 0 A, watch, restore")
     watch_options(test_pause)
 
+    test_floor = commands.add_parser(
+        "test-floor", help="step the limit down to find where the car stops, then restore"
+    )
+    test_floor.add_argument(
+        "--steps",
+        type=_steps,
+        default=list(DEFAULT_FLOOR_STEPS),
+        help="comma-separated amps, 0..--ceiling (default: "
+        + ",".join(map(str, DEFAULT_FLOOR_STEPS))
+        + ")",
+    )
+    test_floor.add_argument("--hold", type=float, default=30.0, help="seconds per step")
+    test_floor.add_argument("--interval", type=float, default=5.0, help="seconds between polls")
+    test_floor.add_argument(
+        "--resume-watch",
+        type=float,
+        default=90.0,
+        help="seconds to watch for the car to draw again after the restore",
+    )
+    test_floor.add_argument(
+        "--ceiling",
+        type=int,
+        default=DEFAULT_CURRENT_CEILING,
+        help=f"highest step allowed (default {DEFAULT_CURRENT_CEILING})",
+    )
+    test_floor.add_argument("--yes", action="store_true", help="skip the typed confirmation")
+
     restore = commands.add_parser("restore", help="set the limit by hand (manual recovery)")
     restore.add_argument("--amps", type=int, required=True, help=f"0..{HIGHEST_CURRENT_CEILING}")
 
     args = parser.parse_args(argv)
+    if args.command == "test-floor":
+        if any(not 0 <= amps <= args.ceiling for amps in args.steps):
+            parser.error(f"--steps must each be between 0 and --ceiling ({args.ceiling})")
+        if args.hold <= 0 or args.interval <= 0 or args.resume_watch < 0:
+            parser.error("--hold and --interval must be positive, --resume-watch not negative")
     if args.command == "test-limit" and not MIN_CURRENT <= args.amps <= args.ceiling:
         parser.error(f"--amps must be between {MIN_CURRENT} and --ceiling ({args.ceiling})")
     if args.command == "restore" and not 0 <= args.amps <= HIGHEST_CURRENT_CEILING:
@@ -721,6 +1027,18 @@ async def _run(args: argparse.Namespace, out: Out) -> int:
                 read_back = (await client.async_get_current_limit()).amps
                 out(f"Current limit set to {args.amps} A (read back: {_fmt(read_back, 'A')}).")
                 return 0
+            if args.command == "test-floor":
+                result = await run_floor_test(
+                    client,
+                    args.steps,
+                    hold=args.hold,
+                    interval=args.interval,
+                    resume_watch=args.resume_watch,
+                    out=out,
+                    yes=args.yes,
+                    host=args.host,
+                )
+                return 1 if result is None else floor_exit_code(result)
             target = 0 if args.command == "test-pause" else args.amps
             verdict = await run_override_test(
                 client,

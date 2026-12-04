@@ -234,10 +234,11 @@ async def test_reconfigure_shows_why_the_new_address_failed(
     assert entry.data == {"host": HOST}
 
 
-async def test_options_set_scan_interval_and_hardware_ceiling_and_reload(
+async def test_options_set_the_scan_interval_and_reload(
     hass: HomeAssistant, charger: FakeCharger, no_setup: AsyncMock
 ) -> None:
-    entry = make_entry()
+    # An entry from before the hardware ceiling was read from the charger.
+    entry = make_entry(options={"scan_interval": 30, "current_ceiling": 24})
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -247,24 +248,25 @@ async def test_options_set_scan_interval_and_hardware_ceiling_and_reload(
     assert result["type"] is FlowResultType.FORM
     schema = result["data_schema"]
     assert schema is not None
-    assert schema({}) == {"scan_interval": 30, "current_ceiling": 32}
+    # The ceiling follows the charger's DIP switch; there is nothing to set.
+    assert schema({}) == {"scan_interval": 30}
 
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"scan_interval": 60, "current_ceiling": 24}
+        result["flow_id"], {"scan_interval": 60}
     )
     await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert entry.options == {"scan_interval": 60, "current_ceiling": 24}
+    assert entry.options == {"scan_interval": 60}
     assert no_setup.call_count == 2  # reloaded with the new options
 
 
 @pytest.mark.parametrize(
     "options",
     [
-        {"scan_interval": 5, "current_ceiling": 32},
-        {"scan_interval": 30, "current_ceiling": 5},
-        {"scan_interval": 30, "current_ceiling": 49},
+        {"scan_interval": 5},
+        {"scan_interval": 3601},
+        {"scan_interval": 30, "current_ceiling": 32},
     ],
 )
 async def test_options_refuse_values_out_of_range(

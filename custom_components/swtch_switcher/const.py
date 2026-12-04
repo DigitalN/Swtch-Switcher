@@ -13,15 +13,15 @@ MANUFACTURER = "Joint Tech"
 
 # Options (config entry options)
 CONF_SCAN_INTERVAL = "scan_interval"
-# The charger's DIP-switch hardware ceiling, in amps. The current limit can
-# move within it but never above it.
-CONF_CURRENT_CEILING = "current_ceiling"
 
 DEFAULT_SCAN_INTERVAL = 30  # seconds
 MIN_SCAN_INTERVAL = 10
 MAX_SCAN_INTERVAL = 3600
 
-DEFAULT_CURRENT_CEILING = 32  # A, the DIP-switch setting on the owner's unit
+# The current limit moves within the charger's DIP-switch hardware ceiling,
+# which the integration reads from the charger (MaxHardCurrent); this is the
+# fallback when a charger does not report it.
+DEFAULT_CURRENT_CEILING = 32  # A
 # The lowest current a J1772 charger can offer a car (10 % pilot duty). Below
 # this the only meaningful value is 0, which is how pause works.
 MIN_CURRENT = 6

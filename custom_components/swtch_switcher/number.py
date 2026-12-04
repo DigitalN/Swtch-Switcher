@@ -34,9 +34,13 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
     _attr_native_step = 1
 
     def __init__(self, coordinator: SwtchCoordinator) -> None:
-        """Create the number; its maximum is the hardware ceiling option."""
+        """Create the number."""
         super().__init__(coordinator, "current_limit")
-        self._attr_native_max_value = coordinator.current_ceiling
+
+    @property
+    def native_max_value(self) -> float:
+        """The hardware ceiling the charger reports, so it follows the DIP switch."""
+        return float(self.coordinator.current_ceiling)
 
     @property
     def available(self) -> bool:

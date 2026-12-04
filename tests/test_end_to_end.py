@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 from homeassistant.components.number import (
+    ATTR_MAX,
+    ATTR_MIN,
     ATTR_VALUE,
     SERVICE_SET_VALUE,
 )
@@ -244,3 +246,22 @@ async def test_the_config_flow_reports_a_wrong_password(
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "invalid_auth"}
+
+
+async def test_the_current_limit_maximum_follows_the_dip_switch(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    entry = await add_charger(hass, {"host": charger.host})
+
+    # The charger's settable limit reads 48 A behind a 32 A DIP switch.
+    state = hass.states.get(CURRENT_LIMIT)
+    assert state.attributes[ATTR_MAX] == 32
+    assert float(state.state) == 32
+
+    charger.max_hard_current = 40  # the DIP switch is moved to 40 A
+    await poll(hass, entry)
+
+    state = hass.states.get(CURRENT_LIMIT)
+    assert state.attributes[ATTR_MAX] == 40
+    assert float(state.state) == 40
+    assert state.attributes[ATTR_MIN] == 6

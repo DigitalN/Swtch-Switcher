@@ -51,7 +51,7 @@ NETWORK = NetworkStatus(
     security_profile=0,
     ocpp_online=True,
 )
-LIMIT = CurrentLimit(amps=16.0, attribute_type="Actual", writable=True)
+LIMIT = CurrentLimit(amps=16.0, attribute_type="Actual", writable=True, hardware_ceiling=32.0)
 
 
 class FakeCharger:

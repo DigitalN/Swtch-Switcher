@@ -54,9 +54,9 @@ reference, read from the firmware's own web UI code, is
 
 - **Sensors:** charging status, current, voltage, power, session + meter energy,
   firmware, charging mode.
-- **Number:** current limit (6 A…32 A; 6 A is the lowest current a J1772
-  charger can offer, and the top follows the DIP-switch ceiling, set in the
-  integration's options).
+- **Number:** current limit (6 A up to the DIP-switch ceiling, in 1 A steps;
+  6 A is the lowest current a J1772 charger can offer, and the top is the
+  charger's own `MaxHardCurrent`, read live, so it follows the switch).
 - **Switch:** pause / resume (session stays open): sets the current limit to
   0 A and restores the previous limit on resume. Unproven until the prototype's
   `test-pause` runs.
