@@ -20,7 +20,11 @@ Commands:
                original setting exactly (e.g. 48 A, even above the ceiling)
                and checks it read back, and prints a verdict: HOLDS, NOT
                APPLIED, REVERTED, NO EFFECT, SESSION ENDED or INCONCLUSIVE.
-  test-pause   The same with 0 A: does the draw go to ~0 with the session open?
+  test-pause   The same with PAUSE_CURRENT (1 A; the charger rejects 0): does
+               the charger suspend (SuspendedEVSE, contactors open) with the car
+               still plugged in? Verdict PAUSED, NOT PAUSED, NOT APPLIED,
+               REVERTED or SESSION ENDED. After the restore it watches
+               --resume-watch s for the car to charge again (exit code 4 if not).
   test-floor   Steps the limit down through --steps (default 10,8,7,6,5,4,3,2,1,0;
                values under 6 A on purpose), holding each --hold s, to find the
                lowest setting at which the car still charges; a step the
@@ -99,6 +103,8 @@ _const = _load("const")
 MIN_CURRENT: int = _const.MIN_CURRENT  # J1772 minimum; 0 is only used by test-pause
 DEFAULT_CURRENT_CEILING: int = _const.DEFAULT_CURRENT_CEILING
 HIGHEST_CURRENT_CEILING: int = _const.HIGHEST_CURRENT_CEILING
+# The setting that pauses: under MIN_CURRENT the charger suspends (proven live).
+PAUSE_CURRENT: int = _const.PAUSE_CURRENT
 DRAWING_THRESHOLD = 1.0  # A: below this the car is not charging
 DROP_TOLERANCE = 0.5  # A: draw <= target + this counts as "dropped to the target"
 # The restore retries with waits of 2, 4, 8 ... s (at most 30 s each) for about
@@ -221,6 +227,8 @@ class Interrupted(Exception):
 class Verdict(enum.Enum):
     HOLDS = "HOLDS"
     NOT_APPLIED = "NOT APPLIED"
+    PAUSED = "PAUSED"
+    NOT_PAUSED = "NOT PAUSED"
     REVERTED = "REVERTED"
     NO_EFFECT = "NO EFFECT"
     INCONCLUSIVE = "INCONCLUSIVE"
@@ -247,12 +255,46 @@ def _session_open(sample: Sample) -> bool:
     return status not in IDLE_STATUSES
 
 
-def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
-    """Decide what a test showed (target 0 is a pause test), from the setting's
-    read-back and the draw: the draw is the evidence.
+def _charging(sample: Sample) -> bool:
+    return (sample.connector_status or "").strip().lower() == "charging"
 
+
+def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
+    """Decide what a test showed, from the setting's read-back and the draw.
+
+    A target under MIN_CURRENT is a pause test (see _judge_pause).
     baseline: the reading just before the limit was set; samples: the polls after.
     """
+    if target < MIN_CURRENT:
+        return _judge_pause(target, baseline, samples)
+    return _judge_limit(target, baseline, samples)
+
+
+def _judge_pause(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
+    """PAUSED: the charger suspended (SuspendedEVSE) with the car still plugged in
+    and no draw. Read-back and session problems are reported as for a limit test."""
+    verdict, reason = _judge_limit(target, baseline, samples)
+    if verdict not in (Verdict.HOLDS, Verdict.NO_EFFECT):
+        return verdict, reason
+    end = samples[-1]
+    status = end.connector_status or "?"
+    if (
+        status.strip().lower() == "suspendedevse"
+        and end.occupied is not False
+        and (end.current is None or end.current < DRAWING_THRESHOLD)
+    ):
+        return Verdict.PAUSED, (
+            f"the charger suspended charging ({status}) with the car still plugged in and no "
+            "draw: the session stays open"
+        )
+    return Verdict.NOT_PAUSED, (
+        f"the status ended as {status} with {_fmt(end.current, 'A')} drawn, not SuspendedEVSE "
+        "with the car plugged in"
+    )
+
+
+def _judge_limit(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
+    """judge() for a limit test: HOLDS when the draw follows the setting."""
     if baseline.current is None or baseline.current < DRAWING_THRESHOLD:
         return Verdict.INCONCLUSIVE, "the car was not drawing current when the test started"
     if baseline.current <= target + DROP_TOLERANCE:
@@ -653,6 +695,9 @@ def floor_verdict(step: FloorStep) -> str:
     end = step.samples[-1]
     if not _session_open(end):
         return "SESSION ENDED"
+    if end.connector_status is not None and not _charging(end):
+        # Live: while suspended the charger keeps reporting the last current.
+        return "STOPPED"
     if end.current is None:
         return "NO DATA"
     if end.current < DRAWING_THRESHOLD:
@@ -700,9 +745,14 @@ def floor_summary(steps: Sequence[FloorStep]) -> list[str]:
     return lines
 
 
+def resume_exit_code(resumed: tuple[float, float] | None) -> int:
+    """0 if the car resumed after the restore, 4 if it did not."""
+    return 0 if resumed is not None else 4
+
+
 def floor_exit_code(result: FloorResult) -> int:
     """0 if the car resumed after the restore, 4 if it did not."""
-    return 0 if result.resumed is not None else 4
+    return resume_exit_code(result.resumed)
 
 
 async def _watch_resume(
@@ -721,7 +771,10 @@ async def _watch_resume(
                 f"{time.strftime('%H:%M:%S')}  resume watch +{elapsed:5.1f}s  "
                 f"status={status.connector_status or '?'}  current={_fmt(status.current, 'A')}"
             )
-            if status.current is not None and status.current > DRAWING_THRESHOLD:
+            # Live: right after a restore the status reads SuspendedEV with the
+            # stale current; only Charging with a real draw counts.
+            charging = (status.connector_status or "").strip().lower() == "charging"
+            if charging and status.current is not None and status.current > DRAWING_THRESHOLD:
                 return status.current, elapsed
         if time.monotonic() - start >= watch:
             return None
@@ -827,6 +880,55 @@ async def run_floor_test(
         report=report,
     )
     resumed = await _watch_resume(client, resume_watch, interval, out, sleep)
+    _report_resume(out, resumed, resume_watch)
+    return FloorResult(done, resumed)
+
+
+@dataclass
+class PauseResult:
+    verdict: Verdict
+    resumed: tuple[float, float] | None  # (A drawn, seconds after the restore), or None
+
+
+async def run_pause_test(
+    client: ChargerApi,
+    *,
+    watch: float,
+    interval: float,
+    resume_watch: float,
+    out: Out = safe_print,
+    yes: bool = False,
+    confirm: Confirm | None = None,
+    sleep: Sleep = asyncio.sleep,
+    host: str = "<charger-ip>",
+    restore_window: float = RESTORE_WINDOW,
+) -> PauseResult | None:
+    """test-pause: set PAUSE_CURRENT, watch, restore, then watch the car resume.
+
+    Returns None if the owner declined; raises RestoreFailed / Interrupted like
+    run_override_test.
+    """
+    out = _never_raise(out)
+    verdict = await run_override_test(
+        client,
+        PAUSE_CURRENT,
+        watch=watch,
+        interval=interval,
+        out=out,
+        yes=yes,
+        confirm=confirm,
+        sleep=sleep,
+        host=host,
+        restore_window=restore_window,
+    )
+    if verdict is None:
+        return None
+    resumed = await _watch_resume(client, resume_watch, interval, out, sleep)
+    _report_resume(out, resumed, resume_watch)
+    return PauseResult(verdict, resumed)
+
+
+def _report_resume(out: Out, resumed: tuple[float, float] | None, resume_watch: float) -> None:
     if resumed is not None:
         out(f"Car resumed after restore: yes ({resumed[0]:g} A after {resumed[1]:.0f}s)")
     else:
@@ -834,7 +936,6 @@ async def run_floor_test(
             f"Car resumed after restore: NO — the car did not resume within {resume_watch:g}s; "
             "start charging from the car or replug"
         )
-    return FloorResult(done, resumed)
 
 
 def _dump(value: Any) -> str:
@@ -957,8 +1058,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     watch_options(test_limit)
 
-    test_pause = commands.add_parser("test-pause", help="set 0 A, watch, restore")
+    test_pause = commands.add_parser(
+        "test-pause", help=f"set {PAUSE_CURRENT} A, watch, restore, watch the car resume"
+    )
     watch_options(test_pause)
+    test_pause.add_argument(
+        "--resume-watch",
+        type=float,
+        default=120.0,
+        help="seconds to watch for the car to charge again after the restore",
+    )
 
     test_floor = commands.add_parser(
         "test-floor", help="step the limit down to find where the car stops, then restore"
@@ -976,7 +1085,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     test_floor.add_argument(
         "--resume-watch",
         type=float,
-        default=90.0,
+        default=120.0,
         help="seconds to watch for the car to draw again after the restore",
     )
     test_floor.add_argument(
@@ -1039,10 +1148,20 @@ async def _run(args: argparse.Namespace, out: Out) -> int:
                     host=args.host,
                 )
                 return 1 if result is None else floor_exit_code(result)
-            target = 0 if args.command == "test-pause" else args.amps
+            if args.command == "test-pause":
+                pause = await run_pause_test(
+                    client,
+                    watch=args.watch,
+                    interval=args.interval,
+                    resume_watch=args.resume_watch,
+                    out=out,
+                    yes=args.yes,
+                    host=args.host,
+                )
+                return 1 if pause is None else resume_exit_code(pause.resumed)
             verdict = await run_override_test(
                 client,
-                target,
+                args.amps,
                 watch=args.watch,
                 interval=args.interval,
                 out=out,

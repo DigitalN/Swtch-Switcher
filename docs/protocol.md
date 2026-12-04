@@ -164,6 +164,24 @@ Responses are **not** encrypted.
   A local `RealCurrentLimit` write takes effect at once and Swtch does not put
   its own value back, at least over minutes. The effective limit is the lower
   of `RealCurrentLimit` and the DIP-switch ceiling.
+
+  **Floor, proven live the same day** (prototype `test-floor`, 30 s per step):
+
+  | `RealCurrentLimit` | Status | Inverter load |
+  | --- | --- | --- |
+  | 10 / 8 / 7 / **6** | `Charging` | 2,399 / 1,949 / 1,709 / **1,460 W** |
+  | 5, 4, 3, 2, 1 | `SuspendedEVSE` — contactors open, car still plugged in | ~160 W (house only) |
+  | 0 | write **rejected** (`attributeStatus: Rejected`) | — |
+
+  So 6 A is the floor, and any setting from 1 to 5 A makes the charger
+  suspend the session itself. Setting 6 A or more again brings the car back on
+  its own: status `SuspendedEV` first, then the car ramps to full within about
+  a minute.
+
+  While the charger is not charging, its `current` (and `voltage`) readings
+  **freeze at the last value** (5.83 A stayed on screen for minutes with 0 A
+  flowing). The client trusts `current` only while `cpStatus` is `Charging`
+  and reads it as 0 A otherwise.
 - `POST /api/ocpp/GetVariables` [F] with
   `{"getVariableData": [{"component": {"name": "..."}, "variable": {"name": "..."}}]}`
   → `data.getVariableResult` = list of `{component, variable, attributeValue, attributeStatus, attributeType?}`.
@@ -211,10 +229,10 @@ Login, QueryOtaStatus, Recover, SetChargingMode, SetChargingStationInfo,
 SetHotspot, SetIfaceMetric, SetNetworkProfile, SetSimConfig, SetWifiConfig,
 ocpp/GetVariables, ocpp/Reset, ocpp/SetVariables, user/ChangePassword.
 
-- **Pause** — **Inference**: set `RealCurrentLimit` to 0 (the OCPP way to suspend a
-  session is a 0 A limit; the session stays open), and restore the previous
-  limit to resume. Whether the firmware accepts 0 is **Unknown**; the
-  prototype tests it.
+- **Pause** — proven live [L]: set `RealCurrentLimit` to 1 A (anything from 1
+  to 5 A works; 0 is rejected). The charger suspends the session itself
+  (`SuspendedEVSE`, contactors open, session open), and restoring a limit of
+  6 A or more resumes it.
 - **Stop** (end the session) — **Unknown**. No local call is known, and the
   connector has no availability variable [L]. A lead: OCPP 2.0.1-style
   `ChargingStation.Available` reads `true` (and `AvailabilityState`

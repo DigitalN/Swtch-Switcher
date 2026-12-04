@@ -1,4 +1,4 @@
-"""The pause switch: hold the charger at 0 A with the session still open."""
+"""The pause switch: suspend charging with the session still open."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ async def async_setup_entry(
 
 
 class PauseSwitch(SwtchEntity, SwitchEntity):
-    """On while the charger's current limit is 0."""
+    """On while the charger's current limit is below what a car can take (6 A)."""
 
     def __init__(self, coordinator: SwtchCoordinator) -> None:
         """Create the switch."""
@@ -39,12 +39,11 @@ class PauseSwitch(SwtchEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        """Paused when the limit is 0."""
-        limit = self.coordinator.current_limit
-        return None if limit is None else limit == 0
+        """Paused when the limit is below MIN_CURRENT."""
+        return self.coordinator.paused
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Pause: remember the current limit, then write 0."""
+        """Pause: remember the current limit, then write PAUSE_CURRENT (1 A)."""
         await self.coordinator.async_pause()
 
     async def async_turn_off(self, **kwargs: Any) -> None:

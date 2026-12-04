@@ -148,15 +148,15 @@ async def test_pause_then_resume(hass: HomeAssistant, charger: FakeCharger) -> N
     await hass.services.async_call(
         SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: PAUSE}, blocking=True
     )
-    assert written_values(charger) == [0]
-    assert charger.max_current == 0
+    assert written_values(charger) == [1]  # the charger suspends below 6 A; it rejects 0
+    assert charger.max_current == 1
     assert hass.states.get(PAUSE).state == STATE_ON
     assert float(hass.states.get(CURRENT_LIMIT).state) == 16  # the resume current
 
     await hass.services.async_call(
         SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: PAUSE}, blocking=True
     )
-    assert written_values(charger) == [0, 16]
+    assert written_values(charger) == [1, 16]
     assert charger.max_current == 16
     assert hass.states.get(PAUSE).state == STATE_OFF
 

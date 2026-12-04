@@ -613,15 +613,22 @@ def _parse_status(cs_info: dict[str, Any]) -> ChargerStatus:
     station = _dict(cs_info.get("chargingStation"))
     connector = _first(_first(cs_info.get("evses")).get("connectors"))
     meter = _float(connector.get("Meter"))
+    connector_status = _str(connector.get("cpStatus"))
+    current = _float(connector.get("current"))
+    if connector_status is not None and connector_status.lower() != "charging":
+        # Live (v1.3.57.1): while not charging (e.g. SuspendedEVSE, contactors open)
+        # the charger keeps reporting the last current it measured. Only a
+        # charging connector's current is real.
+        current = 0.0
     return ChargerStatus(
         serial_number=_str(station.get("serialNumber")) or _str(cs_info.get("id")),
         model=_str(station.get("model")),
         firmware_version=_str(station.get("firmwareVersion")),
         charging_mode=_str(cs_info.get("chargingMode")),
-        connector_status=_str(connector.get("cpStatus")),
+        connector_status=connector_status,
         availability=_str(connector.get("availablity")),
         occupied=_bool(cs_info.get("isOccupied")),
-        current=_float(connector.get("current")),
+        current=current,
         voltage=_float(connector.get("voltage")),
         # Meter is in 0.1 Wh; 0 (or less) is a known firmware glitch, not a reset.
         meter_wh=meter / 10 if meter is not None and meter > 0 else None,

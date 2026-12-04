@@ -155,9 +155,13 @@ class FakeCharger:
       writable per max_current_mutability), has_max_current, ceiling (highest
       value accepted, 48), accept_zero. max_current is an alias of whichever
       variable is the settable limit, kept for older tests.
-    - car: stop_below (the car draws 0 A, status stopped_status, while the
-      limit in force is below it), no_resume (once stopped, it stays stopped);
-      reject_below (SetVariables rejects a limit below it).
+    - suspend and resume, as on the live charger: a limit in force below
+      suspend_below (6) opens the contactors: cpStatus "SuspendedEVSE" and the
+      reported current FROZEN at its last charging value (the live firmware
+      keeps reporting it). Raising the limit to suspend_below or more gives
+      "SuspendedEV" (still stale) for resume_delay seconds, then "Charging".
+      no_resume: the car never resumes. A write of 0 is Rejected (accept_zero
+      False, as live); reject_below rejects any limit below it.
     - other: ignore_writes (answer Accepted but keep the old value),
       key_format (how the web UI writes the key: "blob", "ssh", "hex", "none"),
       asset_chunk_delay / asset_stall (stream JS assets slowly / stall mid-way),
@@ -237,16 +241,18 @@ class FakeCharger:
         self.max_current_mutability = "ReadOnly"  # MaxCurrent's own mutability
         self.legacy_max_current: float = 32  # MaxCurrent without RealCurrentLimit
         self.ignore_writes = False  # SetVariables says Accepted but changes nothing
-        # The car: stops drawing (status stopped_status) while the limit in force
-        # is below stop_below; with no_resume it stays stopped once it stopped.
-        self.stop_below: float | None = None
-        self.stopped_status = "SuspendedEVSE"
+        # Live behaviour: a limit under suspend_below suspends charging (contactors
+        # open, current frozen); raising it again resumes after resume_delay s.
+        self.suspend_below: float = 6
+        self.resume_delay = 0.0
         self.no_resume = False
-        self._car_stopped = False
+        self._suspended = False
+        self._resume_at: float | None = None  # time.monotonic() when charging resumes
+        self._frozen_current = 0.0  # the last current reported while charging
         self.reject_below: float | None = None  # SetVariables rejects a limit below this
         self.fail_next_writes = 0  # answer the next N SetVariables with envelope code 500
         self.ceiling = 48  # SetVariables rejects a limit above this
-        self.accept_zero = True  # SetVariables rejects a limit of 0 when False
+        self.accept_zero = False  # live: the charger rejects a limit of 0
         # Extra raw variables listed after the live ones.
         self.extra_variables: list[dict[str, Any]] = []
         # (component, variable) -> value for ocpp/GetVariables beyond the limits.
@@ -342,15 +348,25 @@ class FakeCharger:
         return min(self.current, self.limit_in_force)
 
     def car_state(self) -> tuple[str, float]:
-        """(cpStatus, reported current) given the knobs and the car's behaviour."""
+        """(cpStatus, reported current), following the live charger's behaviour."""
         if self.connector_status != "Charging":
             return self.connector_status, 0.0
-        below = self.stop_below is not None and self.limit_in_force < self.stop_below
-        if below and self.no_resume:
-            self._car_stopped = True
-        if below or self._car_stopped:
-            return self.stopped_status, 0.0
-        return self.connector_status, self.reported_current
+        if self.limit_in_force < self.suspend_below:
+            self._suspended, self._resume_at = True, None
+            return "SuspendedEVSE", self._frozen_current
+        if self._suspended:
+            if self._resume_at is None:  # the limit was raised without a write
+                self._resume_at = time.monotonic() + self.resume_delay
+            if self.no_resume or time.monotonic() < self._resume_at:
+                return "SuspendedEV", self._frozen_current
+            self._suspended, self._resume_at = False, None
+        self._frozen_current = self.reported_current
+        return "Charging", self._frozen_current
+
+    def _limit_written(self) -> None:
+        """After a limit change: start the resume clock if it lifts a suspension."""
+        if self._suspended and self.limit_in_force >= self.suspend_below:
+            self._resume_at = time.monotonic() + self.resume_delay
 
     @property
     def limit_in_force(self) -> float:
@@ -720,7 +736,12 @@ class FakeCharger:
             self._check_item(item)
             status = self.set_status_for(item)
             if status == "Accepted" and not self.ignore_writes:
+                self.car_state()  # settle the car at the old limit first
                 self.max_current = float(item["attributeValue"])
+                if self.limit_in_force < self.suspend_below:
+                    self._suspended, self._resume_at = True, None
+                else:
+                    self._limit_written()
             results.append(
                 {
                     "attributeStatus": status,
