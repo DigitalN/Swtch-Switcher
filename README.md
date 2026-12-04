@@ -12,9 +12,9 @@ Home Assistant 2026.10 or later · tested on a real charger (Joint Tech EVL007,
 firmware v1.3.57.1)
 
 <p>
-  <img src="docs/images/device-controls-and-sensors.png" alt="The charger's controls (current limit slider, pause switch), sensors and diagnostics in Home Assistant" width="386">
+  <img src="docs/images/device-controls-and-sensors.png" alt="The charger's controls (current limit slider, pause switch), sensors and diagnostics in Home Assistant" width="386" align="top">
   &nbsp;
-  <img src="docs/images/device-info.png" alt="Device info card: EVL007 by Joint Tech, firmware v1.3.57.1" width="384">
+  <img src="docs/images/device-info.png" alt="Device info card: EVL007 by Joint Tech, firmware v1.3.57.1" width="384" align="top">
 </p>
 
 <sub>The charger in Home Assistant, charging at a 6 A limit.</sub>
