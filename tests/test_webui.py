@@ -164,3 +164,20 @@ async def test_does_not_fetch_scripts_from_another_origin(
     finally:
         await other.close()
     assert other_fetches == []
+
+
+@pytest.mark.parametrize("key_format", ["ssh", "hex"])
+async def test_key_in_the_other_forms_the_firmware_accepts(
+    session: aiohttp.ClientSession, charger: FakeCharger, key_format: str
+) -> None:
+    charger.key_format = key_format
+    settings = await webui.async_fetch_login_settings(session, charger.host, request_timeout=5)
+    assert settings.public_key == charger.keys.public_key_blob
+
+
+def test_hex_strings_far_from_the_iv_are_not_taken_for_the_key() -> None:
+    text = MINIFIED.replace(f'_f("{KEY}")', "_f(k)") + 'const h="' + "ab" * 32 + '";'
+    with pytest.raises(ChargerProtocolError, match="public key"):
+        webui.parse_login_settings(
+            ["x" * 2000 + text[text.index("async") :], text[: text.index("async")]]
+        )

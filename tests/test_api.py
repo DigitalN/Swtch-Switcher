@@ -721,7 +721,7 @@ async def test_raw_reads_are_limited_to_the_two_get_endpoints(
 
 
 async def test_a_failed_reread_does_not_arm_the_throttle(
-    client: ChargerClient, charger: FakeCharger
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
 ) -> None:
     await client.async_get_status()
     charger.rotate(password="N3w@Firmware")
@@ -731,5 +731,34 @@ async def test_a_failed_reread_does_not_arm_the_throttle(
         await client.async_get_status()
 
     del charger.replies["/"]
-    status = await client.async_get_status()  # re-reads at once and heals
+    freezer.tick(61)  # a failed re-read backs off for 60 s, not 10 minutes
+    status = await client.async_get_status()
     assert status.connector_status == "Charging"
+
+
+async def test_unparsable_web_ui_after_an_update_backs_off_instead_of_downloading_every_poll(
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    await client.async_get_status()
+    charger.rotate()
+    charger.key_format = "none"  # the new bundle carries no key we can find
+
+    for _ in range(5):
+        with pytest.raises(ChargerError):
+            await client.async_get_status()
+        freezer.tick(5)
+    assert charger.webui_fetches == 2  # setup + one failed re-read, then backing off
+
+    freezer.tick(60)  # 60 s backoff over: one more try, which also fails
+    with pytest.raises(ChargerError):
+        await client.async_get_status()
+    assert charger.webui_fetches == 3
+    freezer.tick(61)  # the backoff doubled to 120 s
+    with pytest.raises(ChargerError):
+        await client.async_get_status()
+    assert charger.webui_fetches == 3
+
+    charger.key_format = "blob"  # the page is fixed
+    freezer.tick(60)
+    await client.async_get_status()
+    assert charger.webui_fetches == 4

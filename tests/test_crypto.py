@@ -91,3 +91,22 @@ def test_iv_must_be_16_bytes() -> None:
     keys = ChargerKeys.generate()
     with pytest.raises(ValueError):
         crypto.encrypt_body({}, keys.public_key_blob, b"too short")
+
+
+def test_generated_keys_are_on_the_curve_and_arbitrary_bytes_mostly_not() -> None:
+    for _ in range(20):
+        raw = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        assert crypto.is_ed25519_public_key(raw)
+    # y = 1 is the identity (x = 0): valid only with the sign bit clear.
+    assert crypto.is_ed25519_public_key((1).to_bytes(32, "little"))
+    assert not crypto.is_ed25519_public_key((1 | 1 << 255).to_bytes(32, "little"))
+    # About half of all y values have no x on the curve.
+    rejected = sum(
+        not crypto.is_ed25519_public_key(y.to_bytes(32, "little")) for y in range(2, 202)
+    )
+    assert 50 < rejected < 150
+
+
+def test_ssh_blob_from_raw_key_round_trips() -> None:
+    raw = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    assert crypto.ed25519_key_from_ssh_blob(crypto.ssh_blob_from_ed25519_key(raw)) == raw

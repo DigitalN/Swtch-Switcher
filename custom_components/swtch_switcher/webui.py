@@ -26,7 +26,16 @@ MAX_SCRIPTS = 32
 # A JS string literal in any quote style; group "q" is the quote, "v" the raw body.
 _STR = r"""(?P<q{n}>["'`])(?P<v{n}>(?:\\.|(?!(?P=q{n}))[^\\\n])*)(?P=q{n})"""
 
+# The three forms the web UI's key parser accepts: the base64 OpenSSH blob,
+# "ssh-ed25519 <blob> [comment]", and 64 hex digits of the raw key.
 _KEY_RE = re.compile(r"""(["'`])(AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]*={0,2})\1""")
+_SSH_KEY_RE = re.compile(
+    r"""(["'`])ssh-ed25519\s+(AAAAC3NzaC1lZDI1NTE5[A-Za-z0-9+/]*={0,2})(?:\s[^"'`\n]*)?\1"""
+)
+_HEX_KEY_RE = re.compile(r"""(["'`])([0-9a-fA-F]{64})\1""")
+# A hex key is only taken this close to the IV marker: 64 hex digits elsewhere
+# in a bundle are as likely a hash.
+_HEX_KEY_WINDOW = 600
 _IV_MARKER = "Encrypt salt must be exactly 16 bytes"
 # The IV literal is assigned (or passed) just before the marker's length check.
 _IV_RE = re.compile(r"""[=(,]\s*(["'`])((?:(?!\1)[^\\\n]){16})\1""")
@@ -104,16 +113,28 @@ class _Collector:
         if self.iv is None:
             self.iv = _find_iv(text)
         if self.key is None:
-            for match in _KEY_RE.finditer(text):
+            self.key = self._find_key(text)
+        if self.credentials is None:
+            self.credentials = _find_credentials(text)
+
+    def _find_key(self, text: str) -> str | None:
+        """The key as a base64 OpenSSH blob, from any of the forms the web UI accepts."""
+        for pattern in (_KEY_RE, _SSH_KEY_RE):
+            for match in pattern.finditer(text):
                 try:
                     crypto.ed25519_key_from_ssh_blob(match.group(2))
                 except ValueError:
                     self.bad_key = True
                     continue
-                self.key = match.group(2)
-                break
-        if self.credentials is None:
-            self.credentials = _find_credentials(text)
+                return match.group(2)
+        for marker in re.finditer(re.escape(_IV_MARKER), text):
+            start = max(0, marker.start() - _HEX_KEY_WINDOW)
+            window = text[start : marker.end() + _HEX_KEY_WINDOW]
+            for match in _HEX_KEY_RE.finditer(window):
+                raw = bytes.fromhex(match.group(2))
+                if crypto.is_ed25519_public_key(raw):
+                    return crypto.ssh_blob_from_ed25519_key(raw)
+        return None
 
     def settings(self) -> LoginSettings:
         if self.key is None:
