@@ -1,192 +1,105 @@
-# Swtch-Switcher
+# <img src="custom_components/swtch_switcher/brand/icon.png" width="48" alt="" align="absmiddle"> Swtch-Switcher
 
-A Home Assistant custom integration that adds the controls Swtch withholds from
-its home charger — live status, a settable current limit and pause/resume —
-**without** cutting the charger off from the Swtch network, so its cash-back
-rewards keep paying.
+Control your Swtch home charger from Home Assistant: see what it's doing, set how
+fast it charges, and pause it. It stays on the Swtch network, so your rewards keep
+paying.
 
-The Swtch home charger is a rebranded **Joint Tech EVL007**. Its firmware keeps a
-local HTTP API on your network (Swtch only hides the web page that uses it).
-This integration talks to that API directly, on your LAN; the charger's own
-connection to Swtch is never touched. See [docs/PLAN.md](docs/PLAN.md) for the
-design, [docs/adr/](docs/adr/) for the decisions and
-[docs/protocol.md](docs/protocol.md) for the API.
+<!-- ha-marketplace:exclude-start -->
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=DigitalN&repository=Swtch-Switcher&category=integration)
+<!-- ha-marketplace:exclude-end -->
 
-> **Status:** monitoring, the current limit and pause are proven on a real
-> charger (firmware v1.3.57.1): a limit set locally took effect within seconds
-> and held while Swtch was driving the charger, 6 A is the lowest current that
-> charges, and a 1 A limit makes the charger suspend the session until the
-> limit goes back up.
+Home Assistant 2026.10 or later · tested on a real charger (Joint Tech EVL007,
+firmware v1.3.57.1)
+
+<p>
+  <img src="docs/images/device-controls-and-sensors.png" alt="The charger's controls (current limit slider, pause switch), sensors and diagnostics in Home Assistant" width="386" align="top">
+  &nbsp;
+  <img src="docs/images/device-info.png" alt="Device info card: EVL007 by Joint Tech, firmware v1.3.57.1" width="384" align="top">
+</p>
+
+<sub>The charger in Home Assistant, charging at a 6 A limit.</sub>
 
 ## What you get
 
-One device per charger, with:
+**Controls**
 
-| Entity | What it is |
-| --- | --- |
-| Charging status, current, voltage, power | Live readings |
-| Meter energy, session energy | Lifetime kWh, and kWh since the car was plugged in |
-| Current limit (number) | 6 A up to your DIP-switch setting in 1 A steps. The top is read from the charger itself, so it follows the switch if you ever change it. While paused it shows, and sets, the limit charging will resume at |
-| Pause (switch) | Sets the limit to 1 A, which makes the charger suspend charging with the session still open; turning it off restores the previous limit and the car resumes by itself within about a minute |
-| Link, link status | Whether the integration can reach and log in to the charger: `connected`, `auth_failed`, `unreachable` or `api_error` (the charger answered in a shape the integration doesn't recognise, or the current limit can't be read — what a Swtch firmware change looks like). Always available — alert on these |
-| Swtch network | Whether the charger's own link to Swtch is up (what keeps rewards paying) |
-| Plugged in | Whether a car is connected (read from a firmware flag whose exact meaning the prototype confirms) |
-| Firmware, charging mode | Diagnostics. Charging mode should always read `ocpp`; anything else means the charger has left the Swtch network's control |
+- **Current limit**: how fast it charges, from 6 A up to your charger's ceiling, in
+  1 A steps. The ceiling is the most your charger allows, set by a DIP switch inside
+  it when it was installed; Swtch-Switcher reads it from the charger.
+- **Pause**: stops charging with the car still plugged in. Turn it off and the car
+  starts charging again within about a minute. While paused, the current limit sets
+  what charging resumes at.
 
-There is **no stop button yet**: the firmware has no known local call that ends
-a session. Automations (schedules, time-of-use, solar) are yours to build in
-Home Assistant on top of these entities.
+**Readings**
 
-## Screenshots
+- **Charging status, current, voltage and power**, live.
+- **Session energy** since the car was plugged in, and **meter energy**, the
+  charger's lifetime total.
+- **Plugged in**: whether a car is connected. It hasn't yet been seen to clear when
+  you unplug; please [open an issue](https://github.com/DigitalN/Swtch-Switcher/issues)
+  if it doesn't.
 
-The charger's device page in Home Assistant, charging at a 6 A limit:
+**Health**, worth an alert
 
-<p>
-  <img src="docs/images/device-controls-and-sensors.png" alt="Controls (current limit slider, pause switch), sensors and diagnostics for the Swtch charger" width="386">
-  &nbsp;
-  <img src="docs/images/device-info.png" alt="Device info card: EVL007 by Joint Tech, firmware v1.3.57.1" width="384">
-</p>
+- **Link** and **Link status**: whether Home Assistant can reach the charger.
+- **Swtch network**: whether the charger is online to Swtch, which is what keeps
+  your rewards paying.
+- **Charging mode**: should always read `ocpp`. Anything else means the charger has
+  left the Swtch network's control.
+
+Schedules, time-of-use and solar charging are yours to build in Home Assistant on
+top of these.
 
 ## Install
 
-You need Home Assistant **2026.10 or newer** on the same network as the
-charger, and the charger's IP address.
+1. **Find the charger's IP address.** In your router's list of connected devices it
+   usually shows up as Espressif, the maker of its Wi-Fi module. Give it a DHCP
+   reservation while you're there, so the address never changes.
+2. **Install Swtch-Switcher** with the button at the top of this page, then restart
+   Home Assistant when it asks. Or copy `custom_components/swtch_switcher` into your
+   `config/custom_components/` folder and restart.
+3. **Connect to the charger.**
+   [![Open your Home Assistant instance and start setting up Swtch-Switcher.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=swtch_switcher)
+   or **Settings → Devices & services → Add integration → Swtch-Switcher**. Enter
+   the charger's IP address and **leave the username and password blank**:
+   Swtch-Switcher reads the charger's factory login from the charger itself.
 
-### 1. Find the charger's IP address
+**Link status** should read **Connected** within a minute.
 
-Open your router's list of connected devices and look for the charger: its
-Wi-Fi module is made by Espressif, so it usually shows up under that maker.
-While you're there, give it a **DHCP reservation** so the address never
-changes.
+## Your Swtch rewards
 
-### 2. Add the repository and install
+- **It only changes the current limit.** Everything else is reading, over your home
+  network.
+- **It never touches the charger's connection to Swtch.** The charger stayed online
+  to Swtch through every live test, with the limit set from Home Assistant and with
+  charging paused.
 
-**Home Assistant 2026.12 and newer (built-in Marketplace):**
+## Troubleshooting
 
-1. Go to **Marketplace** → **Add from link** (top right).
-2. Paste `https://github.com/DigitalN/Swtch-Switcher`, category **Integration**.
-3. Open **Swtch-Switcher** and click **Install**, then confirm.
-4. Click **Restart Home Assistant** when the page asks for it.
+- **Link status says Unreachable.** Check the IP address, and that the charger is
+  powered and on your network. If its address changed, use **Reconfigure** on the
+  integration instead of deleting it.
+- **Link status says Login refused or Unexpected answer.** The charger refused the
+  login, or answered in a way Swtch-Switcher doesn't recognise. That's what a Swtch
+  firmware update looks like. Please
+  [open an issue](https://github.com/DigitalN/Swtch-Switcher/issues); the
+  [prototype tool](docs/DEVELOPMENT.md#checking-a-charger-with-the-prototype-tool)
+  can show what the charger is sending.
+- **It disconnects for a moment now and then.** The charger allows one login at a
+  time, so opening its web page in a browser logs Swtch-Switcher out. It logs back
+  in by itself.
 
-**Older Home Assistant with HACS:** HACS → ⋮ → **Custom repositories** → add
-`https://github.com/DigitalN/Swtch-Switcher`, category **Integration** →
-install **Swtch-Switcher** → restart Home Assistant.
+## Credits
 
-**Manually:** copy `custom_components/swtch_switcher` into your Home Assistant
-`config/custom_components/` folder and restart.
+The login, request encryption and endpoints were reimplemented from the charger's
+own firmware. The read-only
+[swtchev-homeassistant](https://github.com/arthvpatel/swtchev-homeassistant)
+integration showed that a local API exists; none of its code is used.
 
-### 3. Connect to the charger
+Swtch-Switcher isn't affiliated with or endorsed by Swtch or Joint Tech.
 
-1. **Settings** → **Devices & services** → **Add integration** → search
-   **Swtch-Switcher**.
-2. Enter the charger's IP address. **Leave username and password blank**: the
-   integration reads the charger's factory login from the charger itself, and
-   re-reads it if a Swtch firmware update changes it.
-3. Pick an area for the device and finish.
+## License
 
-### 4. Check it works
-
-Open the new device. Within a poll or two (every 30 s by default):
-
-- **Link status** reads `connected`. If it shows `unreachable`, check the IP;
-  `auth_failed` or `api_error` mean the charger refused the login or answered
-  in a way the integration doesn't recognise (a firmware change) — see
-  [docs/protocol.md](docs/protocol.md) and open an issue.
-- **Current**, **voltage** and **power** show real numbers while the car
-  charges, and **Swtch network** is on.
-- The **current limit** slider runs from 6 A up to your DIP-switch setting.
-
-### Good to know
-
-- The charger allows **one login at a time**. Opening its web page in a browser,
-  or running the prototype tool, logs the integration out for a moment; it logs
-  back in by itself.
-- If the charger's address changes, use **Reconfigure** on the integration
-  rather than deleting it.
-- Pause and the current limit never touch the charger's link to Swtch: the
-  integration only ever writes the connector's current limit, and the charger
-  stayed online to Swtch throughout the live tests. Swtch can see that setting,
-  though, so watch your Swtch app the first few times you use it.
-
-## The prototype tool (optional)
-
-`tools/prototype_override.py` is the go/no-go test from the plan; on firmware
-v1.3.57.1 it has already passed. Use it to check a charger on other firmware,
-or after a Swtch update. Run it from a computer on the same network as the
-charger, at a moment you choose, with the car plugged in and charging for the
-`test-*` commands. If the integration is
-already installed, disable it first (Settings → Devices & services →
-Swtch-Switcher → ⋮ → Disable): the charger allows one login at a time, so the
-two would keep logging each other out. Over SSH, run it inside `tmux` or
-`screen` so a dropped connection doesn't end it; it always tries to restore
-the limit anyway, and keeps a log file of what it did. It needs Python 3.13+
-with `aiohttp` and `cryptography`:
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install aiohttp cryptography
-```
-
-Read-only look at the charger (changes nothing):
-
-```bash
-.venv/bin/python tools/prototype_override.py --host <charger-ip> discover
-```
-
-Lower the current limit, watch whether the car's draw drops and holds, then put
-the original limit back (it always restores, even on Ctrl-C):
-
-```bash
-.venv/bin/python tools/prototype_override.py --host <charger-ip> test-limit --amps 16
-```
-
-Pause (a 1 A limit, which makes the charger suspend the session), then check
-the car resumes:
-
-```bash
-.venv/bin/python tools/prototype_override.py --host <charger-ip> test-pause
-```
-
-Find the lowest current that still charges (steps down from 10 A to 1 A, then
-restores and checks the car resumes; it prints a table, one row per step):
-
-```bash
-.venv/bin/python tools/prototype_override.py --host <charger-ip> test-floor
-```
-
-`test-limit` ends with a verdict: **HOLDS** means local control works under Swtch;
-**REVERTED** means the limit took, then Swtch stamped its own value back, which reopens
-[ADR 0002](docs/adr/0002-control-through-the-local-api.md); **NOT APPLIED**
-means the charger never took the value (or clamped it), which points at the
-firmware rather than Swtch. `test-pause` reports **PAUSED** or **NOT PAUSED**;
-NO EFFECT, INCONCLUSIVE and SESSION ENDED explain themselves. If putting the
-original limit back ever fails, the tool says so loudly; `restore --amps N` sets the limit by
-hand. The original limit is restored, but never above the DIP-switch ceiling the
-charger reports. `discover` prints the charger's raw replies (passwords
-redacted) and its connector settings; please share it if something doesn't
-work.
-
-## Develop
-
-```bash
-uv venv --python 3.14 .venv && uv pip install --python .venv/bin/python -r requirements_test.txt
-```
-
-```bash
-.venv/bin/python -m pytest
-```
-
-```bash
-.venv/bin/mypy && .venv/bin/ruff check
-```
-
-All tests run against an in-process fake charger; nothing touches the network.
-
-## Credits and licence
-
-The login, request encryption and endpoints were reimplemented from the
-charger's own firmware (its web UI JavaScript). The read-only community
-integration [arthvpatel/swtchev-homeassistant](https://github.com/arthvpatel/swtchev-homeassistant)
-showed that a local API exists and was the prior-art reference; none of its code
-is used.
-
-Licensed under the [GNU GPL v3](LICENSE).
+Free and open source under the [GNU GPL v3 or later](LICENSE): use it, change it and
+share it, but what you share stays open too. To see how it works, build it, or check
+a charger on other firmware, see [DEVELOPMENT.md](docs/DEVELOPMENT.md).
