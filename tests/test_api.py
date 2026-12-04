@@ -11,6 +11,7 @@ import aiohttp
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 
+from custom_components.swtch_switcher import crypto
 from custom_components.swtch_switcher.api import (
     ChargerAuthError,
     ChargerClient,
@@ -114,11 +115,11 @@ async def test_status_parsing_is_tolerant(client: ChargerClient, charger: FakeCh
         connector_status="SuspendedEV",
         availability=None,
         occupied=False,
-        current=None,
-        voltage=240.0,
+        current=0.0,  # not charging: the reported current is not trusted
+        voltage=None,  # not charging: frozen, so unknown
         meter_wh=None,
     )
-    assert status.power_w is None
+    assert status.power_w == 0.0
 
 
 @pytest.mark.parametrize(
@@ -169,48 +170,94 @@ async def test_network_parsing_is_tolerant(client: ChargerClient, charger: FakeC
 # --- connector variables -------------------------------------------------------- #
 
 
-async def test_current_limit_read(client: ChargerClient, charger: FakeCharger) -> None:
-    charger.max_current = 24
+async def test_current_limit_is_real_current_limit_with_max_current_and_ceiling(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    # As on the live charger: RealCurrentLimit 48 (settable), DIP switch 32,
+    # MaxCurrent 32 (it mirrors the DIP switch).
     assert await client.async_get_current_limit() == CurrentLimit(
-        amps=24.0, attribute_type="Actual", writable=True
+        amps=48.0,
+        attribute_type="Actual",
+        writable=True,
+        variable_name="RealCurrentLimit",
+        max_current_amps=32.0,
+        hardware_ceiling=32.0,
     )
+
+
+async def test_max_current_mirrors_the_dip_switch_not_the_setting(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    # Live v1.3.57.1: MaxCurrent read 32 with RealCurrentLimit at 12 and at 24.
+    charger.real_current_limit = 16
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.max_current_amps, limit.hardware_ceiling) == (16.0, 32.0, 32.0)
 
 
 async def test_read_only_current_limit_is_not_writable(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_mutability = "ReadOnly"
-    charger.max_current_attr_type = None
-    assert await client.async_get_current_limit() == CurrentLimit(
-        amps=32.0, attribute_type=None, writable=False
-    )
+    charger.limit_mutability = "ReadOnly"
+    charger.limit_attr_type = None
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.attribute_type, limit.writable) == (48.0, None, False)
 
 
-async def test_missing_current_limit_is_a_protocol_error(
+async def test_firmware_without_real_current_limit_falls_back_to_max_current(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
+    charger.has_real_current_limit = False
+    charger.max_current_mutability = "ReadWrite"
+    charger.legacy_max_current = 24
+    assert await client.async_get_current_limit() == CurrentLimit(
+        amps=24.0,
+        attribute_type="Actual",
+        writable=True,
+        variable_name="MaxCurrent",
+        max_current_amps=24.0,
+        hardware_ceiling=32.0,
+    )
+
+    await client.async_set_current_limit(10)
+
+    assert charger.writes[-1]["variable"] == {"name": "MaxCurrent"}
+    assert charger.legacy_max_current == 10
+    # (No violation: without RealCurrentLimit, MaxCurrent is the permitted write.)
+
+
+async def test_no_limit_variable_at_all_is_a_protocol_error(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.has_real_current_limit = False
     charger.has_max_current = False
-    with pytest.raises(ChargerProtocolError, match="MaxCurrent"):
+    with pytest.raises(ChargerProtocolError, match="neither RealCurrentLimit nor MaxCurrent"):
         await client.async_get_current_limit()
 
 
 async def test_unparsable_current_limit_value_is_none(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
+    charger.has_real_current_limit = False
     charger.has_max_current = False
-    charger.extra_variables = [{"name": "MaxCurrent", "value": "", "mutability": "ReadWrite"}]
-    assert await client.async_get_current_limit() == CurrentLimit(
-        amps=None, attribute_type=None, writable=True
-    )
+    charger.extra_variables = [{"name": "RealCurrentLimit", "value": "", "mutability": "ReadWrite"}]
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.max_current_amps, limit.writable) == (None, None, True)
 
 
 async def test_list_connector_variables_returns_the_raw_list(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
     charger.extra_variables = [{"name": "Foo", "value": "1", "mutability": "ReadWrite"}]
-    assert await client.async_list_connector_variables() == [
-        {"name": "MaxCurrent", "value": "32", "mutability": "ReadWrite", "attrType": "Actual"},
-        {"name": "Foo", "value": "1", "mutability": "ReadWrite"},
+    variables = await client.async_list_connector_variables()
+    assert [(v["name"], v["value"], v["mutability"]) for v in variables] == [
+        ("ConnectorType", "J1772", "ReadWrite"),
+        ("MaxHardCurrent", "32", "ReadOnly"),
+        ("QRCodeURL", "", "ReadWrite"),
+        ("EVSEID", "", "ReadWrite"),
+        ("RealCurrentLimit", "48", "ReadWrite"),
+        ("MaxCurrent", "32", "ReadOnly"),
+        ("MaxSoftCurrent", "48", "ReadOnly"),
+        ("Foo", "1", "ReadWrite"),
     ]
 
 
@@ -257,18 +304,29 @@ async def test_set_current_limit_sends_the_firmware_body(
         {
             "attributeType": "Actual",
             "attributeValue": 16,
-            "variable": {"name": "MaxCurrent"},
+            "variable": {"name": "RealCurrentLimit"},
             "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}},
         }
     ]
-    assert (await client.async_get_current_limit()).amps == 16.0
+    limit = await client.async_get_current_limit()
+    assert (limit.amps, limit.max_current_amps) == (16.0, 32.0)
     assert "POST /api/ocpp/SetVariables" in charger.requests
+
+
+async def test_draw_is_capped_at_the_lower_of_setting_and_dip_switch(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.current = 40  # what the car would draw
+    await client.async_set_current_limit(40)
+    assert (await client.async_get_status()).current == 32.0  # the DIP switch caps it
+    await client.async_set_current_limit(12)
+    assert (await client.async_get_status()).current == 12.0
 
 
 async def test_set_uses_the_attr_type_from_the_last_read(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_attr_type = "Target"
+    charger.limit_attr_type = "Target"
     await client.async_get_current_limit()
     reads_before = charger.requests.count("POST /api/ListComponents")
 
@@ -281,16 +339,41 @@ async def test_set_uses_the_attr_type_from_the_last_read(
 async def test_set_omits_attr_type_when_unknown(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_attr_type = None
+    charger.limit_attr_type = None
     await client.async_set_current_limit(8)
     assert "attributeType" not in charger.writes[-1]
     assert charger.max_current == 8
 
 
-async def test_zero_pauses(client: ChargerClient, charger: FakeCharger) -> None:
-    await client.async_set_current_limit(0)
-    assert charger.max_current == 0
-    assert (await client.async_get_status()).current == 0.0
+async def test_one_amp_pauses_and_the_stale_current_reads_zero(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    await client.async_set_current_limit(1)
+    status = await client.async_get_status()
+    assert (status.connector_status, status.current, status.power_w) == ("SuspendedEVSE", 0.0, 0.0)
+    raw = await client.async_get_raw("GetChargingStationInfo")
+    assert raw["csInfo"]["evses"][0]["connectors"][0]["current"] == "31.52"  # frozen, as live
+
+
+async def test_zero_is_never_written(client: ChargerClient, charger: FakeCharger) -> None:
+    # The live charger rejects 0; pause is PAUSE_CURRENT (1 A).
+    with pytest.raises(ValueError, match=r"at least 1 A \(PAUSE_CURRENT\)"):
+        await client.async_set_current_limit(0)
+    assert charger.requests == []
+
+
+async def test_resuming_reads_suspended_ev_until_the_car_ramps_up(
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    charger.resume_delay = 15  # live: ~15 s before the car draws again
+    await client.async_set_current_limit(1)
+    await client.async_set_current_limit(32)
+
+    status = await client.async_get_status()
+    assert (status.connector_status, status.current) == ("SuspendedEV", 0.0)
+    freezer.tick(16)
+    status = await client.async_get_status()
+    assert (status.connector_status, status.current) == ("Charging", 31.52)
 
 
 async def test_negative_amps_is_a_value_error_before_any_request(
@@ -301,21 +384,21 @@ async def test_negative_amps_is_a_value_error_before_any_request(
     assert charger.requests == []
 
 
-@pytest.mark.parametrize("amps", [33, 0])
+@pytest.mark.parametrize("amps", [49, 5])
 async def test_rejected_write_raises_command_rejected(
     client: ChargerClient, charger: FakeCharger, amps: int
 ) -> None:
-    charger.accept_zero = False
-    with pytest.raises(ChargerCommandRejected, match="Rejected"):
+    charger.reject_below = 6
+    with pytest.raises(ChargerCommandRejected, match=r"RealCurrentLimit = .* Rejected"):
         await client.async_set_current_limit(amps)
-    assert charger.max_current == 32
+    assert charger.real_current_limit == 48
 
 
 async def test_read_only_limit_is_rejected_without_writing(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_mutability = "ReadOnly"
-    with pytest.raises(ChargerCommandRejected, match="ReadOnly"):
+    charger.limit_mutability = "ReadOnly"
+    with pytest.raises(ChargerCommandRejected, match="RealCurrentLimit variable as ReadOnly"):
         await client.async_set_current_limit(10)
     assert charger.writes == []
 
@@ -323,9 +406,9 @@ async def test_read_only_limit_is_rejected_without_writing(
 async def test_limit_that_became_writable_is_read_again(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_mutability = "ReadOnly"
+    charger.limit_mutability = "ReadOnly"
     await client.async_get_current_limit()
-    charger.max_current_mutability = "ReadWrite"
+    charger.limit_mutability = "ReadWrite"
     await client.async_set_current_limit(10)
     assert charger.max_current == 10
 
@@ -622,19 +705,41 @@ async def test_swtch_link_is_read_in_either_spelling(
     assert (await client.async_get_network()).ocpp_online is False
 
 
-async def test_max_current_is_matched_case_insensitively_and_written_as_listed(
+async def test_limit_is_matched_case_insensitively_and_written_as_listed(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
-    charger.max_current_name = "maxCurrent"
+    charger.limit_name = "realCurrentLimit"
 
     limit = await client.async_get_current_limit()
     await client.async_set_current_limit(10)
 
-    assert limit == CurrentLimit(
-        amps=32.0, attribute_type="Actual", writable=True, variable_name="maxCurrent"
-    )
-    assert charger.writes[-1]["variable"] == {"name": "maxCurrent"}
-    assert charger.max_current == 10
+    assert limit.variable_name == "realCurrentLimit"
+    assert charger.writes[-1]["variable"] == {"name": "realCurrentLimit"}
+    assert charger.real_current_limit == 10
+
+
+async def test_the_fake_flags_a_max_current_write_when_real_current_limit_exists(
+    session: aiohttp.ClientSession, socket_enabled: None
+) -> None:
+    async with FakeCharger() as charger:
+        client = ChargerClient(session, charger.host, timeout=5)
+        await client.async_get_status()  # log in
+        item = {
+            "attributeValue": 10,
+            "variable": {"name": "MaxCurrent"},
+            "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}},
+        }
+        body = crypto.encrypt_body(
+            {"setVariableData": [item]}, charger.keys.public_key_blob, charger.iv
+        )
+        async with session.post(
+            f"http://{charger.host}/api/ocpp/SetVariables",
+            json=body,
+            headers={"Authorization": f"Bearer {charger.token}"},
+        ):
+            pass
+        assert len(charger.violations) == 1
+        assert "MaxCurrent" in charger.violations[0]
 
 
 async def test_refused_logins_reread_the_web_ui_at_most_every_10_minutes(
@@ -834,3 +939,40 @@ async def test_stalled_web_ui_script_backs_off_instead_of_refetching_every_poll(
             await client.async_get_status()
 
     assert charger.webui_fetches == 1
+
+
+@pytest.mark.parametrize(
+    ("cp_status", "expected"),
+    [("SuspendedEVSE", 0.0), ("SuspendedEV", 0.0), ("Available", 0.0), ("charging", 5.83)],
+)
+async def test_current_is_trusted_only_while_charging(
+    client: ChargerClient, charger: FakeCharger, cp_status: str, expected: float
+) -> None:
+    # Live: while suspended the charger keeps reporting the last current (5.83 A).
+    charger.cs_info_override = {
+        "evses": [{"connectors": [{"cpStatus": cp_status, "current": "5.83", "voltage": "239.53"}]}]
+    }
+    status = await client.async_get_status()
+    assert status.current == expected
+    # The voltage freezes too: unknown (None) while not charging.
+    charging = cp_status.lower() == "charging"
+    assert status.voltage == (239.53 if charging else None)
+    assert status.power_w == pytest.approx(expected * 239.53 if charging else 0.0)
+
+
+async def test_unparsable_current_while_charging_is_none(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.cs_info_override = {
+        "evses": [{"connectors": [{"cpStatus": "Charging", "current": "n/a"}]}]
+    }
+    status = await client.async_get_status()
+    assert status.current is None
+    assert status.power_w is None
+
+
+async def test_current_without_a_status_is_kept(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.cs_info_override = {"evses": [{"connectors": [{"current": "5.83"}]}]}
+    assert (await client.async_get_status()).current == 5.83

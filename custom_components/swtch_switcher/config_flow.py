@@ -24,14 +24,10 @@ from homeassistant.helpers.selector import (
 
 from .api import ChargerAuthError, ChargerClient, ChargerProtocolError, ChargerUnreachable
 from .const import (
-    CONF_CURRENT_CEILING,
     CONF_SCAN_INTERVAL,
-    DEFAULT_CURRENT_CEILING,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    HIGHEST_CURRENT_CEILING,
     MAX_SCAN_INTERVAL,
-    MIN_CURRENT,
     MIN_SCAN_INTERVAL,
     NAME,
 )
@@ -65,7 +61,7 @@ class SwtchSwitcherConfigFlow(ConfigFlow, domain=DOMAIN):
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
-        """Options: how often to poll, and the hardware ceiling."""
+        """Options: how often to poll."""
         return SwtchSwitcherOptionsFlow()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -132,7 +128,11 @@ class SwtchSwitcherConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class SwtchSwitcherOptionsFlow(OptionsFlowWithReload):
-    """Poll interval and the DIP-switch hardware ceiling. Saving reloads the entry."""
+    """How often to poll. Saving reloads the entry.
+
+    The hardware ceiling is not an option: it is read from the charger's DIP
+    switch on every poll. Saving drops a ceiling stored by an older version.
+    """
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Show and save the options."""
@@ -146,12 +146,6 @@ class SwtchSwitcherOptionsFlow(OptionsFlowWithReload):
                     default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
                 ): probatio.All(
                     probatio.Coerce(int), probatio.Range(MIN_SCAN_INTERVAL, MAX_SCAN_INTERVAL)
-                ),
-                probatio.Required(
-                    CONF_CURRENT_CEILING,
-                    default=options.get(CONF_CURRENT_CEILING, DEFAULT_CURRENT_CEILING),
-                ): probatio.All(
-                    probatio.Coerce(int), probatio.Range(MIN_CURRENT, HIGHEST_CURRENT_CEILING)
                 ),
             }
         )

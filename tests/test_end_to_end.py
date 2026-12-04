@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 from homeassistant.components.number import (
+    ATTR_MAX,
+    ATTR_MIN,
     ATTR_VALUE,
     SERVICE_SET_VALUE,
 )
@@ -39,9 +41,9 @@ LINK = "binary_sensor.swtch_charger_link"
 CURRENT_LIMIT = "number.swtch_charger_current_limit"
 PAUSE = "switch.swtch_charger_pause"
 
-MAX_CURRENT_ITEM = {
+LIMIT_ITEM = {
     "attributeType": "Actual",
-    "variable": {"name": "MaxCurrent"},
+    "variable": {"name": "RealCurrentLimit"},
     "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}},
 }
 
@@ -49,7 +51,7 @@ MAX_CURRENT_ITEM = {
 @pytest.fixture
 async def charger(hass: HomeAssistant, socket_enabled: None) -> AsyncIterator[FakeCharger]:
     """The fake charger, serving on 127.0.0.1. Fails the test if the integration
-    makes any request outside the allowlist or writes anything but MaxCurrent."""
+    makes any request outside the allowlist or writes anything but RealCurrentLimit."""
     async with FakeCharger() as charger:
         yield charger
         assert charger.violations == []
@@ -120,7 +122,7 @@ async def test_add_the_charger_and_read_it_live(
     assert float(value("sensor.swtch_charger_session_energy")) == pytest.approx(7.5)
 
 
-async def test_setting_the_current_limit_writes_max_current(
+async def test_setting_the_current_limit_writes_real_current_limit(
     hass: HomeAssistant, charger: FakeCharger
 ) -> None:
     entry = await add_charger(hass, {"host": charger.host})
@@ -132,7 +134,7 @@ async def test_setting_the_current_limit_writes_max_current(
         blocking=True,
     )
 
-    assert charger.writes == [{**MAX_CURRENT_ITEM, "attributeValue": 20}]
+    assert charger.writes == [{**LIMIT_ITEM, "attributeValue": 20}]
     assert charger.max_current == 20
     assert float(hass.states.get(CURRENT_LIMIT).state) == 20
     assert float(hass.states.get("sensor.swtch_charger_current").state) == 20  # capped
@@ -146,15 +148,15 @@ async def test_pause_then_resume(hass: HomeAssistant, charger: FakeCharger) -> N
     await hass.services.async_call(
         SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: PAUSE}, blocking=True
     )
-    assert written_values(charger) == [0]
-    assert charger.max_current == 0
+    assert written_values(charger) == [1]  # the charger suspends below 6 A; it rejects 0
+    assert charger.max_current == 1
     assert hass.states.get(PAUSE).state == STATE_ON
     assert float(hass.states.get(CURRENT_LIMIT).state) == 16  # the resume current
 
     await hass.services.async_call(
         SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: PAUSE}, blocking=True
     )
-    assert written_values(charger) == [0, 16]
+    assert written_values(charger) == [1, 16]
     assert charger.max_current == 16
     assert hass.states.get(PAUSE).state == STATE_OFF
 
@@ -244,3 +246,22 @@ async def test_the_config_flow_reports_a_wrong_password(
 
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "invalid_auth"}
+
+
+async def test_the_current_limit_maximum_follows_the_dip_switch(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    entry = await add_charger(hass, {"host": charger.host})
+
+    # The charger's settable limit reads 48 A behind a 32 A DIP switch.
+    state = hass.states.get(CURRENT_LIMIT)
+    assert state.attributes[ATTR_MAX] == 32
+    assert float(state.state) == 32
+
+    charger.max_hard_current = 40  # the DIP switch is moved to 40 A
+    await poll(hass, entry)
+
+    state = hass.states.get(CURRENT_LIMIT)
+    assert state.attributes[ATTR_MAX] == 40
+    assert float(state.state) == 40
+    assert state.attributes[ATTR_MIN] == 6

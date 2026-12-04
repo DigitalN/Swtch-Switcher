@@ -41,10 +41,11 @@ reference, read from the firmware's own web UI code, is
 - `GetNetworkInfo` — backend URL, OCPP version, security profile, whether the
   Swtch link is online.
 - `ListComponents` + `ocpp/SetVariables` — read and set the connector's
-  **`MaxCurrent`** (the current limit). This is what the firmware's own
-  "Limit Current (A)" screen does. _(Corrected 2026-12-04: an earlier read
-  took `SetChargingStationInfo` for the current-limit call. It edits the
-  device's identity and charging mode instead, so we never send it.)_
+  **`RealCurrentLimit`** (the settable current limit; the limit in force is
+  the lower of it and the DIP-switch ceiling, `MaxHardCurrent`). _(Corrected
+  twice on 2026-12-04: an earlier read took `SetChargingStationInfo` for the
+  current-limit call, which edits the device's identity instead; then the
+  live charger showed `MaxCurrent` is read-only and mirrors the DIP switch.)_
 - `SetChargingMode` — switches between OCPP, local plug-and-charge and local
   card. Leaving OCPP takes Swtch out of authorising sessions, so it is **not**
   used for pause or stop.
@@ -54,12 +55,12 @@ reference, read from the firmware's own web UI code, is
 
 - **Sensors:** charging status, current, voltage, power, session + meter energy,
   firmware, charging mode.
-- **Number:** current limit (6 A…32 A; 6 A is the lowest current a J1772
-  charger can offer, and the top follows the DIP-switch ceiling, set in the
-  integration's options).
+- **Number:** current limit (6 A up to the DIP-switch ceiling, in 1 A steps;
+  6 A is the lowest current a J1772 charger can offer, and the top is the
+  charger's own `MaxHardCurrent`, read live, so it follows the switch).
 - **Switch:** pause / resume (session stays open): sets the current limit to
-  0 A and restores the previous limit on resume. Unproven until the prototype's
-  `test-pause` runs.
+  1 A, which makes the charger suspend the session itself, and restores the
+  previous limit on resume. Proven live.
 - **Button:** stop (ends the session) — **not built yet.** The firmware's local
   API has no start, stop or availability call (see
   [protocol.md](protocol.md#pause-and-stop)); the prototype's `discover` lists
@@ -72,15 +73,15 @@ reference, read from the firmware's own web UI code, is
 - **Also:** a "Swtch network" connectivity binary_sensor (the charger's own link
   to Swtch, which is what keeps rewards paying) and a "plugged in" binary_sensor.
 
-## The one unproven assumption
+## The one assumption — proven 2026-12-04
 
-That a current or mode change sent **locally** overrides Swtch while the charger
-is in OCPP mode, instead of Swtch stamping its own value back. Everything rests
-on this.
+That a current change sent **locally** overrides Swtch while the charger is in
+OCPP mode, instead of Swtch stamping its own value back. Everything rested on
+this; the live test below confirmed it for the current limit and for pause.
 
 **Prototype first.** Before building the integration, a throwaway prototype
 (see the `prototype` skill) does exactly one thing: with the car plugged in,
-set `maxCurrent` low via the local API and confirm the car's draw actually
+set the current limit low via the local API and confirm the car's draw actually
 drops and holds. If it doesn't, ADR 0002 reopens (relay fallback, or revisit the
 car route). A control write to a live charger is deliberate and owner-authorised,
 at a chosen moment.
@@ -94,9 +95,20 @@ at a chosen moment.
 4. Package for HACS; document install.
 
 _Status, 2026-12-04:_ the prototype tool (`tools/prototype_override.py`) and
-the integration (steps 2–4) are built and tested against a fake charger. The
-go/no-go still stands: the current limit and pause are unproven on the real
-charger until the owner runs the prototype's `test-limit` and `test-pause`.
+the integration (steps 2–4) are built and tested against a fake charger.
+
+**Go, for the current limit.** On the real charger, in OCPP mode under Swtch,
+a local write of the connector's `RealCurrentLimit` took the car from 31.6 A
+to 11.7 A and to 23.7 A within seconds and held for minutes, confirmed by the
+home inverter's load power ([protocol.md](protocol.md)). The assumption holds
+for the current limit.
+
+**Go, for pause.** A floor test showed 6 A is the lowest current that charges;
+any limit from 1 to 5 A makes the charger suspend the session itself
+(`SuspendedEVSE`, contactors open, session open), and 0 A is rejected. Pause is
+therefore a 1 A limit, and the car resumed by itself within a minute when the
+limit went back up. Whether Swtch ever re-asserts the limit over hours or
+across sessions is the next thing to watch.
 
 ## Open risks
 
@@ -104,8 +116,11 @@ charger until the owner runs the prototype's `test-limit` and `test-pause`.
   and could change or lock the local API.
 - Swtch may re-assert its own OCPP charging profile; the prototype tells us
   whether local settings win, lose, or need re-sending.
-- The exact firmware calls for pause vs stop are not yet known. Pause is built
-  as a 0 A current limit; stop has no known local call.
+- Stop has no known local call. Pause is a 1 A current limit, which makes the
+  charger suspend the session itself (proven live).
+- Swtch can read and change `RealCurrentLimit` (it is also an OCPP 1.6
+  configuration key). It did not change it during the live tests; whether it
+  ever does over hours or across sessions is still to watch.
 - The charger's reported status may lag reality; confirm against live behaviour.
 
 ## Out of scope

@@ -40,7 +40,13 @@ class ChargerStatus:
 
     @property
     def power_w(self) -> float | None:
-        """Power in W (single phase: volts x amps), or None if either is unknown."""
+        """Power in W (single phase: volts x amps), or None if either is unknown.
+
+        No current means no power, even when the voltage is unknown (the charger
+        reports no trustworthy voltage while not charging).
+        """
+        if self.current == 0:
+            return 0.0
         if self.current is None or self.voltage is None:
             return None
         return self.current * self.voltage
@@ -58,10 +64,22 @@ class NetworkStatus:
 
 @dataclass(frozen=True, slots=True)
 class CurrentLimit:
-    """The connector's MaxCurrent variable, from POST /api/ListComponents."""
+    """The connector's current limit, from POST /api/ListComponents.
 
-    amps: float | None  # the limit in A; 0 means paused; None if absent/unparsable
-    attribute_type: str | None  # the variable's attrType, echoed back when setting it
-    writable: bool  # False when the variable's mutability is "ReadOnly"
-    # The name as the charger lists it (matched case-insensitively); written back as is.
-    variable_name: str = "MaxCurrent"
+    amps / attribute_type / writable / variable_name describe the settable
+    limit: RealCurrentLimit on the live firmware (or MaxCurrent on firmware
+    without it). The charger holds the car's draw to RealCurrentLimit, under
+    the DIP-switch ceiling (verified live on v1.3.57.1).
+    """
+
+    # The settable limit in A (None if unparsable). Under MIN_CURRENT the charger
+    # suspends charging (paused); the integration pauses at PAUSE_CURRENT (1 A).
+    amps: float | None
+    attribute_type: str | None  # its attrType, echoed back when setting it
+    writable: bool  # False when its mutability is "ReadOnly"
+    # Its name as the charger lists it (matched case-insensitively); written back as is.
+    variable_name: str = "RealCurrentLimit"
+    # The charger's MaxCurrent variable. On v1.3.57.1 it reads the hardware
+    # ceiling and does NOT follow RealCurrentLimit: not the limit in effect.
+    max_current_amps: float | None = None
+    hardware_ceiling: float | None = None  # MaxHardCurrent: the DIP-switch ceiling

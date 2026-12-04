@@ -22,9 +22,9 @@ from . import crypto, webui
 from .const import (
     CONNECTOR_ID,
     CURRENT_LIMIT_COMPONENT,
-    CURRENT_LIMIT_VARIABLE,
     DEFAULT_TIMEOUT,
     EVSE_ID,
+    PAUSE_CURRENT,
 )
 from .models import ChargerStatus, CurrentLimit, LoginSettings, NetworkStatus
 
@@ -37,6 +37,15 @@ WEBUI_REREAD_INTERVAL = 600.0  # seconds
 # After a web-UI fetch that reached the charger but failed (HTTP error, no key
 # found): wait this long before the next, doubling up to WEBUI_REREAD_INTERVAL.
 WEBUI_REREAD_BACKOFF = 60.0  # seconds
+# The connector variables of the current limit (names matched case-insensitively).
+# The live firmware (v1.3.57.1) lists RealCurrentLimit as the settable limit (it
+# holds the car's draw, verified live) and MaxCurrent, read-only, which mirrors
+# the DIP-switch ceiling and does not follow the setting. Firmware without
+# RealCurrentLimit: MaxCurrent is taken as the limit.
+SETTABLE_LIMIT_VARIABLE = "RealCurrentLimit"
+MAX_CURRENT_VARIABLE = "MaxCurrent"
+HARDWARE_CEILING_VARIABLE = "MaxHardCurrent"
+
 # The read-only GET endpoints async_get_raw may read.
 RAW_READ_ENDPOINTS = ("GetChargingStationInfo", "GetNetworkInfo")
 # The cookie the web UI sends the token in (alongside the Bearer header).
@@ -73,7 +82,7 @@ class ChargerCommandRejected(ChargerError):
     """A write reached the charger, which refused it.
 
     For example: SetVariables answered with attributeStatus other than
-    "Accepted", or the MaxCurrent variable is ReadOnly.
+    "Accepted", or the current-limit variable is ReadOnly.
     """
 
 
@@ -111,7 +120,7 @@ class ChargerClient:
         self._token: str | None = None
         self._renew_at = 0.0  # time.time() after which the token is renewed first
         self._login_lock = asyncio.Lock()
-        self._limit: CurrentLimit | None = None  # the last MaxCurrent read
+        self._limit: CurrentLimit | None = None  # the last current-limit read
         # One state for every web-UI fetch (the first, and re-reads after a refused
         # login): no fetch before _fetch_not_before (time.monotonic()); while a
         # failed fetch's error is stored, calls raise it without touching the network.
@@ -156,46 +165,63 @@ class ChargerClient:
         return await self._async_call("GET", f"/api/{endpoint}")
 
     async def async_get_current_limit(self) -> CurrentLimit:
-        """Read the connector's MaxCurrent via POST /api/ListComponents.
+        """Read the connector's current limit via POST /api/ListComponents.
 
-        Raises ChargerProtocolError if the connector has no MaxCurrent variable.
+        The settable limit is RealCurrentLimit (MaxCurrent on firmware without
+        it); MaxCurrent and MaxHardCurrent fill max_current_amps and
+        hardware_ceiling. Raises ChargerProtocolError if neither limit variable
+        is listed.
         """
         variables = await self.async_list_connector_variables()
+        by_name: dict[str, dict[str, Any]] = {}
         for variable in variables:
-            if not isinstance(variable, dict):
-                continue
-            name = variable.get("name")
-            # The firmware matches the name case-insensitively, as we do.
-            if isinstance(name, str) and name.lower() == CURRENT_LIMIT_VARIABLE.lower():
-                limit = CurrentLimit(
-                    amps=_float(variable.get("value")),
-                    attribute_type=_str(variable.get("attrType")),
-                    writable=variable.get("mutability") != "ReadOnly",
-                    variable_name=name,
-                )
-                self._limit = limit
-                return limit
-        names = ", ".join(str(v.get("name")) for v in variables if isinstance(v, dict))
-        raise ChargerProtocolError(
-            f"Charger at {self._host} lists no {CURRENT_LIMIT_VARIABLE} variable on its "
-            f"connector (it lists: {names or 'nothing'})"
+            name = variable.get("name") if isinstance(variable, dict) else None
+            if isinstance(name, str):
+                by_name.setdefault(name.lower(), variable)
+        settable = by_name.get(SETTABLE_LIMIT_VARIABLE.lower())
+        max_current = by_name.get(MAX_CURRENT_VARIABLE.lower())
+        ceiling = by_name.get(HARDWARE_CEILING_VARIABLE.lower())
+        limit_variable = settable if settable is not None else max_current
+        if limit_variable is None:
+            names = ", ".join(str(v.get("name")) for v in variables if isinstance(v, dict))
+            raise ChargerProtocolError(
+                f"Charger at {self._host} lists neither {SETTABLE_LIMIT_VARIABLE} nor "
+                f"{MAX_CURRENT_VARIABLE} on its connector (it lists: {names or 'nothing'})"
+            )
+        limit = CurrentLimit(
+            amps=_float(limit_variable.get("value")),
+            attribute_type=_str(limit_variable.get("attrType")),
+            writable=limit_variable.get("mutability") != "ReadOnly",
+            variable_name=str(limit_variable["name"]),
+            max_current_amps=(
+                _float(max_current.get("value")) if max_current is not None else None
+            ),
+            hardware_ceiling=_float(ceiling.get("value")) if ceiling is not None else None,
         )
+        self._limit = limit
+        return limit
 
     async def async_set_current_limit(self, amps: int) -> None:
-        """Set the connector's MaxCurrent via POST /api/ocpp/SetVariables.
+        """Set the connector's current limit via POST /api/ocpp/SetVariables.
 
-        amps must be >= 0 (0 pauses); the caller enforces the upper bound and
-        the J1772 minimum. Raises ValueError for a negative value,
-        ChargerCommandRejected if the charger does not accept it.
+        Writes RealCurrentLimit (or MaxCurrent on firmware without it), under the
+        name the charger lists.
+
+        amps must be >= PAUSE_CURRENT (1 A): a value under MIN_CURRENT pauses
+        (the charger suspends), and the charger rejects 0, so 0 is never sent.
+        The caller enforces the upper bound. Raises ValueError for a value under
+        PAUSE_CURRENT, ChargerCommandRejected if the charger does not accept it.
         """
-        if amps < 0:
-            raise ValueError(f"current limit must be >= 0 A, got {amps}")
+        if amps < PAUSE_CURRENT:
+            raise ValueError(
+                f"current limit must be at least {PAUSE_CURRENT} A (PAUSE_CURRENT), got {amps}"
+            )
         limit = self._limit
         if limit is None or not limit.writable:
             limit = await self.async_get_current_limit()
         if not limit.writable:
             raise ChargerCommandRejected(
-                f"Charger at {self._host} reports its {CURRENT_LIMIT_VARIABLE} variable as "
+                f"Charger at {self._host} reports its {limit.variable_name} variable as "
                 "ReadOnly; the current limit cannot be changed"
             )
         item: dict[str, Any] = {}
@@ -217,7 +243,7 @@ class ChargerClient:
         statuses = [_dict(r).get("attributeStatus") for r in results]
         if not statuses or any(status != "Accepted" for status in statuses):
             raise ChargerCommandRejected(
-                f"Charger at {self._host} did not accept {CURRENT_LIMIT_VARIABLE} = {amps} A "
+                f"Charger at {self._host} did not accept {limit.variable_name} = {amps} A "
                 f"(attributeStatus: {', '.join(map(str, statuses)) or 'none returned'})"
             )
 
@@ -591,16 +617,26 @@ def _parse_status(cs_info: dict[str, Any]) -> ChargerStatus:
     station = _dict(cs_info.get("chargingStation"))
     connector = _first(_first(cs_info.get("evses")).get("connectors"))
     meter = _float(connector.get("Meter"))
+    connector_status = _str(connector.get("cpStatus"))
+    current = _float(connector.get("current"))
+    voltage = _float(connector.get("voltage"))
+    if connector_status is not None and connector_status.lower() != "charging":
+        # Live (v1.3.57.1): while not charging (e.g. SuspendedEVSE, contactors open)
+        # the charger keeps reporting the last current and voltage it measured.
+        # Only a charging connector's readings are real: no current flows, and
+        # the voltage is unknown.
+        current = 0.0
+        voltage = None
     return ChargerStatus(
         serial_number=_str(station.get("serialNumber")) or _str(cs_info.get("id")),
         model=_str(station.get("model")),
         firmware_version=_str(station.get("firmwareVersion")),
         charging_mode=_str(cs_info.get("chargingMode")),
-        connector_status=_str(connector.get("cpStatus")),
+        connector_status=connector_status,
         availability=_str(connector.get("availablity")),
         occupied=_bool(cs_info.get("isOccupied")),
-        current=_float(connector.get("current")),
-        voltage=_float(connector.get("voltage")),
+        current=current,
+        voltage=voltage,
         # Meter is in 0.1 Wh; 0 (or less) is a known firmware glitch, not a reset.
         meter_wh=meter / 10 if meter is not None and meter > 0 else None,
     )

@@ -105,8 +105,10 @@ Responses are **not** encrypted.
   ```
 
   [L] Numbers arrive as strings. `availablity` is the firmware's spelling
-  (the web UI reads it too [F]). The only status value seen so far is
-  `"Charging"`; other values are **Unknown** (the UI has no list of them). No
+  (the web UI reads it too [F]). Status values seen live: `Charging`,
+  `SuspendedEVSE` (the charger has stopped offering current, e.g. a limit
+  below 6 A) and `SuspendedEV` (offering current, the car not yet taking it);
+  others are **Unknown** (the UI has no list of them). No
   power or session-energy field exists: power is `voltage × current` (single
   phase) and session energy must be derived from `Meter`.
 
@@ -116,10 +118,11 @@ Responses are **not** encrypted.
     against the kWh the Swtch app shows.
   - [R] A `Meter` reading of 0 is a firmware glitch, not a reset; the client
     treats it as "no reading".
-  - `isOccupied` is read as "a car is plugged in" — **Inference**. [L] It was
-    true while a car was plugged in and charging; [F] the web UI only uses it
-    to refuse a firmware update or factory reset with "Charging in progress".
-    It may mean "charging" instead; the prototype's pause test shows which.
+  - `isOccupied` is read as "a car is plugged in". [L] It stayed true through
+    minutes of `SuspendedEVSE` with no current flowing, so it does not mean
+    "charging"; [F] the web UI only uses it to refuse a firmware update or
+    factory reset with "Charging in progress". That it turns false on unplug
+    is **Inference** (not yet seen).
 - `GET /api/GetNetworkInfo` [F: endpoint; L: reply] → `data.info.profile` =
   `{"ocppCsmsUrl": "wss://entry.swtchenergy.com", "ocppVersion": "OCPP16",
   "securityProfile": 0, "isOcppOnline": true}`, plus `wifi` (which includes
@@ -131,10 +134,57 @@ Responses are **not** encrypted.
 - `POST /api/ListComponents` [F] with `{"name": "connector", "evse": {"connectorId": 1, "id": 1}}`
   → `data.components[0].variables` = a list of variables, each with at least
   `name`, `value`, `mutability` (`"ReadOnly"` or writable) and `attrType`.
-  The UI labels the variable **`MaxCurrent`** "Limit Current (A)", matching the
-  name case-insensitively and writing back the name the charger listed; the
-  client does the same. The full variable list is **Unknown** until read from
-  a live charger.
+  The UI labels a variable named `MaxCurrent` (matched case-insensitively)
+  "Limit Current (A)" and lets the user edit every variable that isn't
+  `ReadOnly`.
+
+  [L] On the owner's charger (v1.3.57.1, DIP switch at 32 A, read 2026-12-04
+  with a car charging at 31.6 A) the connector's variables are:
+
+  | Variable | Value | Mutability | Meaning |
+  | --- | --- | --- | --- |
+  | `ConnectorType` | `J1772` | ReadWrite | option list NACS / J1772 / J1772NTC |
+  | `MaxHardCurrent` | 32 | ReadOnly | the DIP-switch hardware ceiling |
+  | `MaxSoftCurrent` | 48 | ReadOnly | **Inference**: the model's highest rating |
+  | `MaxCurrent` | 32 | ReadOnly | mirrors the hardware ceiling: it stayed 32 while `RealCurrentLimit` was 12 and 24 [L] |
+  | **`RealCurrentLimit`** | 48 | **ReadWrite** | the settable current limit; also an OCPP 1.6 configuration key (`ocpp16key`), so Swtch can read and change it too |
+  | `QRCodeURL`, `EVSEID` | empty | ReadWrite | display settings, hidden in the UI |
+
+  So `MaxCurrent` is **not** settable on this charger: the current limit is
+  `RealCurrentLimit`. The client writes `RealCurrentLimit`, and falls back to
+  `MaxCurrent` only on a charger that lists no `RealCurrentLimit`.
+
+  **Proven live, 2026-12-04** (prototype `test-limit`, car charging, charger in
+  OCPP mode under Swtch; the home inverter's load power measured
+  independently):
+
+  | `RealCurrentLimit` | Car's draw | Inverter load | Held for |
+  | --- | --- | --- | --- |
+  | 48 (32 A DIP in force) | 31.6 A | 7,549 W | — |
+  | 12 | 11.7 A within 10 s | 2,859 W | 2.5 min, read back unchanged |
+  | 24 | 23.7 A within 10 s | 5,800 W | 2.5 min, read back unchanged |
+
+  A local `RealCurrentLimit` write takes effect at once and Swtch does not put
+  its own value back, at least over minutes. The effective limit is the lower
+  of `RealCurrentLimit` and the DIP-switch ceiling.
+
+  **Floor, proven live the same day** (prototype `test-floor`, 30 s per step):
+
+  | `RealCurrentLimit` | Status | Inverter load |
+  | --- | --- | --- |
+  | 10 / 8 / 7 / **6** | `Charging` | 2,399 / 1,949 / 1,709 / **1,460 W** |
+  | 5, 4, 3, 2, 1 | `SuspendedEVSE` — contactors open, car still plugged in | ~160 W (house only) |
+  | 0 | write **rejected** (`attributeStatus: Rejected`) | — |
+
+  So 6 A is the floor, and any setting from 1 to 5 A makes the charger
+  suspend the session itself. Setting 6 A or more again brings the car back on
+  its own: status `SuspendedEV` first, then the car ramps to full within about
+  a minute.
+
+  While the charger is not charging, its `current` (and `voltage`) readings
+  **freeze at the last value** (5.83 A stayed on screen for minutes with 0 A
+  flowing). The client trusts `current` only while `cpStatus` is `Charging`
+  and reads it as 0 A otherwise.
 - `POST /api/ocpp/GetVariables` [F] with
   `{"getVariableData": [{"component": {"name": "..."}, "variable": {"name": "..."}}]}`
   → `data.getVariableResult` = list of `{component, variable, attributeValue, attributeStatus, attributeType?}`.
@@ -147,7 +197,7 @@ Responses are **not** encrypted.
   {"setVariableData": [{
      "attributeType": "<attrType from ListComponents>",
      "attributeValue": 16,
-     "variable": {"name": "MaxCurrent"},
+     "variable": {"name": "RealCurrentLimit"},
      "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}}}]}
   ```
 
@@ -158,8 +208,8 @@ Responses are **not** encrypted.
   (**Inference** for this firmware); the client follows it. This is
   what the firmware's own "Connector → Limit Current (A)" screen sends; it is
   **not** `SetChargingStationInfo`. The screen sends every writable connector
-  variable in one batch; the client sends only `MaxCurrent`. Whether the
-  charger accepts a batch of one is **Unknown** until the prototype runs.
+  variable in one batch; the client sends only `RealCurrentLimit`, and the
+  charger accepts that batch of one [L].
 - `POST /api/SetChargingStationInfo` with `{"csInfo": {...whole csInfo...}}`
   edits the device identity (name, vendor, model, serial) and charging mode.
   **Do not use**: it rewrites identity fields Swtch relies on.
@@ -182,10 +232,18 @@ Login, QueryOtaStatus, Recover, SetChargingMode, SetChargingStationInfo,
 SetHotspot, SetIfaceMetric, SetNetworkProfile, SetSimConfig, SetWifiConfig,
 ocpp/GetVariables, ocpp/Reset, ocpp/SetVariables, user/ChangePassword.
 
-- **Pause** — **Inference**: set `MaxCurrent` to 0 (the OCPP way to suspend a
-  session is a 0 A limit; the session stays open), and restore the previous
-  limit to resume. Whether the firmware accepts 0 is **Unknown**; the
-  prototype tests it.
-- **Stop** (end the session) — **Unknown**. No local call is known. The
-  prototype's `discover` command lists the connector's variables, which may
-  reveal one. Until then the integration ships no stop button.
+- **Pause** — proven live [L]: set `RealCurrentLimit` to 1 A (anything from 1
+  to 5 A works; 0 is rejected). The charger suspends the session itself
+  (`SuspendedEVSE`, contactors open, session open), and restoring a limit of
+  6 A or more resumes it.
+- **Stop** (end the session) — **Unknown**. No local call is known, and the
+  connector has no availability variable [L]. A lead: OCPP 2.0.1-style
+  `ChargingStation.Available` reads `true` (and `AvailabilityState`
+  `Available`) through `ocpp/GetVariables` [L]; whether setting it ends a
+  session, and what Swtch sees if it does, is **Unknown**. Until a stop call is
+  proven the integration ships no stop button.
+
+[L] Other device-model variables read on 2026-12-04: `SmartChargingCtrlr.Enabled`
+`true`, `TxCtrlr.StopTxOnEVSideDisconnect` `true`,
+`AuthCtrlr.AuthorizeRemoteStart` `false`, `OCPPCommCtrlr.HeartbeatInterval` 60.
+`ConnectorCtrlr.Enabled` / `Available` and `EVSE.*` answer `UnknownComponent`.
