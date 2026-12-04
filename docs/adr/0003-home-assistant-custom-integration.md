@@ -56,3 +56,11 @@ option.
   device firmware itself.
 - The exact firmware calls behind pause and stop are not yet pinned down — that
   is the prototype's job (see [PLAN.md](../PLAN.md)).
+
+## Note, 2026-12-04 (stop not yet delivered, decision unchanged)
+
+The stop button is still part of this decision but is not built: the
+firmware's local API has no start, stop or availability call
+([protocol.md](../protocol.md#pause-and-stop)). Pause is delivered as a 0 A
+current limit. Stop follows once the prototype's `discover` run finds a local
+call that ends a session without touching the Swtch link.

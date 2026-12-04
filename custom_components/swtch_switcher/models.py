@@ -63,3 +63,5 @@ class CurrentLimit:
     amps: float | None  # the limit in A; 0 means paused; None if absent/unparsable
     attribute_type: str | None  # the variable's attrType, echoed back when setting it
     writable: bool  # False when the variable's mutability is "ReadOnly"
+    # The name as the charger lists it (matched case-insensitively); written back as is.
+    variable_name: str = "MaxCurrent"

@@ -84,7 +84,7 @@ async def test_resume_falls_back_to_the_hardware_ceiling_when_no_limit_was_ever_
     hass: HomeAssistant, charger: FakeCharger
 ) -> None:
     charger.limit = CurrentLimit(amps=0.0, attribute_type="Actual", writable=True)
-    await setup_entry(hass, make_entry(options={"max_current": 24}))
+    await setup_entry(hass, make_entry(options={"current_ceiling": 24}))
     assert hass.states.get(PAUSE).state == STATE_ON
 
     await resume(hass)
@@ -130,3 +130,30 @@ async def test_a_failed_pause_tells_the_owner_what_happened(
     assert raised.value.translation_domain == "swtch_switcher"
     assert raised.value.translation_key == key
     assert hass.states.get(PAUSE).state == STATE_OFF
+
+
+async def test_resume_never_asks_for_more_than_the_hardware_ceiling(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    # The charger was at 32 A; the owner then lowered the ceiling to 24 A.
+    charger.limit = CurrentLimit(amps=32.0, attribute_type="Actual", writable=True)
+    await setup_entry(hass, make_entry(options={"current_ceiling": 24}))
+
+    await pause(hass)
+    assert hass.states.get(CURRENT_LIMIT).state == "24.0"
+    await resume(hass)
+
+    assert charger.writes == [0, 24]
+
+
+async def test_resume_never_asks_for_less_than_a_car_can_take(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    charger.limit = CurrentLimit(amps=3.0, attribute_type="Actual", writable=True)
+    await setup_entry(hass)
+
+    await pause(hass)
+    assert hass.states.get(CURRENT_LIMIT).state == "6.0"
+    await resume(hass)
+
+    assert charger.writes == [0, 6]

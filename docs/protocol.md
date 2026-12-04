@@ -1,15 +1,25 @@
 # The charger's local control API (firmware v1.3.57.1)
 
-What the integration talks to, as read from the charger's own web UI on
-2026-12-04 (`/assets/index-*.js` and its lazy chunks, firmware v1.3.57.1, web
-UI V1.3.0). This is the clean-room source for the code in
-`custom_components/swtch_switcher/`: facts about the device, written in our own
-words. No code from any other integration is used.
+What the integration talks to, on firmware v1.3.57.1 (web UI V1.3.0). This is
+the clean-room source for the code in `custom_components/swtch_switcher/`:
+facts about the device, written in our own words. No code from any other
+integration is used.
 
-Everything below is a fact read from the firmware unless marked **Unknown** or
-**Inference**.
+Each fact is tagged with where it came from:
 
-## Transport
+- **[F]** read from the firmware's own web UI code (`/assets/index-*.js` and its
+  lazy chunks, fetched read-only from the charger on 2026-12-04);
+- **[L]** seen in a live reply from the owner's charger on 2026-12-04, read
+  through the web page's own logged-in session (`GetChargingStationInfo`,
+  `GetNetworkInfo`);
+- **[R]** reported by other owners of these chargers during the design
+  research — unverified on this unit;
+- **Inference** or **Unknown** — not established; the prototype run
+  (`tools/prototype_override.py`) is designed to settle these.
+
+Untagged statements in a section share that section's tag.
+
+## Transport [F]
 
 - Plain HTTP on port 80, same origin: `http://<charger-ip>/api/<Name>`.
 - Every response body is JSON: `{"code": <int>, "msg": <str>, "data": {...}}`.
@@ -17,28 +27,35 @@ Everything below is a fact read from the firmware unless marked **Unknown** or
   body still has `code` and `msg`), and HTTP 401 as "not logged in / token
   rejected".
 - Requests send `Content-Type: application/json`, `Accept: application/json`,
-  and `Authorization: Bearer <accessToken>` once logged in.
+  and, once logged in, `Authorization: Bearer <accessToken>`. The web UI also
+  stores the token in a `Portal_TOKEN` cookie, so the browser sends it as a
+  cookie too; which of the two the charger checks is **Unknown**, so the client
+  sends both.
 - `GET` requests carry no body.
 - **Every `POST` body is encrypted** (the web UI's request helper encrypts by
   default, including the login). See [Body encryption](#body-encryption).
 
-## Login
+## Login [F]
 
 - `POST /api/Login`, encrypted body `{"username": "...", "password": "..."}`.
 - Success: `code` 200, `data` = `{"accessToken": "<JWT>", "expires": ..., "username": "..."}`.
-  The token is a three-part JWT; its payload carries `exp` (Unix seconds).
-  The meaning/format of `expires` is **Unknown** (prefer the JWT `exp`).
+  The token is a three-part JWT [L: the token the page stored was three-part].
+  That its payload carries a usable `exp` (Unix seconds) is **Inference**; the
+  web UI stores `expires` but never acts on it, and its format is **Unknown**.
+  The client honours `exp` only when it lies in the future, and otherwise
+  relies on HTTP 401.
 - Failure: `code` 500, shown in the UI as "Incorrect User name or Password."
   The HTTP status for that reply may be 200 or 500; treat both as JSON.
 - The factory account (`username`, `password`) is written into the web UI's
   JavaScript, which logs itself in on page load. We read it from there at run
   time rather than hard-coding it.
-- The charger keeps **one valid token at a time**: any new login (ours, or the
-  web UI opened in a browser) invalidates the previous token, after which
-  requests with the old token get HTTP 401. Logins must therefore be serialised
-  and a 401 answered with one fresh login and one retry.
+- [R] The charger keeps **one valid token at a time** (tokens last about 24 h):
+  any new login (ours, or the web UI opened in a browser) invalidates the
+  previous token, after which requests with the old token get HTTP 401. Logins
+  are therefore serialised, and a 401 is answered with one fresh login and one
+  retry.
 
-## Body encryption
+## Body encryption [F]
 
 All values here are bytes unless noted; base64 is standard (with padding).
 
@@ -70,7 +87,8 @@ Responses are **not** encrypted.
 
 ## Reads
 
-- `GET /api/GetChargingStationInfo` → `data.csInfo`, for example:
+- `GET /api/GetChargingStationInfo` [F: endpoint; L: reply] → `data.csInfo`,
+  for example (the owner's charger, 2026-12-04):
 
   ```json
   {
@@ -86,28 +104,42 @@ Responses are **not** encrypted.
   }
   ```
 
-  Numbers arrive as strings. `availablity` is the firmware's spelling.
-  `Meter` is the lifetime energy register in **0.1 Wh** (29826600.00 → 2982.66
-  kWh); a reading of 0 is a known firmware glitch, not a reset. The only
-  status value seen so far is `"Charging"`; other values are **Unknown** (the
-  UI has no list of them). No power or session-energy field exists: power is
-  `voltage × current` (single phase) and session energy must be derived from
-  `Meter`.
-- `GET /api/GetNetworkInfo` → `data.info.profile` =
+  [L] Numbers arrive as strings. `availablity` is the firmware's spelling
+  (the web UI reads it too [F]). The only status value seen so far is
+  `"Charging"`; other values are **Unknown** (the UI has no list of them). No
+  power or session-energy field exists: power is `voltage × current` (single
+  phase) and session energy must be derived from `Meter`.
+
+  - `Meter` is the lifetime energy register. Its unit, **0.1 Wh**, is [R] and
+    **Inference**: 29826600.00 then reads 2,983 kWh, which fits a home charger
+    installed in 2025, where Wh would give an implausible 29,827 kWh. Check it
+    against the kWh the Swtch app shows.
+  - [R] A `Meter` reading of 0 is a firmware glitch, not a reset; the client
+    treats it as "no reading".
+  - `isOccupied` is read as "a car is plugged in" — **Inference**. [L] It was
+    true while a car was plugged in and charging; [F] the web UI only uses it
+    to refuse a firmware update or factory reset with "Charging in progress".
+    It may mean "charging" instead; the prototype's pause test shows which.
+- `GET /api/GetNetworkInfo` [F: endpoint; L: reply] → `data.info.profile` =
   `{"ocppCsmsUrl": "wss://entry.swtchenergy.com", "ocppVersion": "OCPP16",
-  "securityProfile": 0, "isOcppOnline": true}`, plus `wifi`, `eth`,
-  `hotspot` and `ifaceDetails` (per interface: `name`, `ip`, `dbm`,
-  `isOnline`, ...).
-- `POST /api/ListComponents` with `{"name": "connector", "evse": {"connectorId": 1, "id": 1}}`
+  "securityProfile": 0, "isOcppOnline": true}`, plus `wifi` (which includes
+  the Wi-Fi password in clear — never log or show it), `eth`, `hotspot` and
+  `ifaceDetails` (per interface: `name`, `ip`, `dbm`, `isOnline`, ...). The
+  live reply spells the Swtch-link flag `isOcppOnline`; the web UI's own code
+  reads `is_ocpp_online` [F], which looks like a bug in the page. The client
+  accepts either.
+- `POST /api/ListComponents` [F] with `{"name": "connector", "evse": {"connectorId": 1, "id": 1}}`
   → `data.components[0].variables` = a list of variables, each with at least
   `name`, `value`, `mutability` (`"ReadOnly"` or writable) and `attrType`.
-  The UI labels the variable **`MaxCurrent`** "Limit Current (A)". The full
-  variable list is **Unknown** until read from a live charger.
-- `POST /api/ocpp/GetVariables` with
+  The UI labels the variable **`MaxCurrent`** "Limit Current (A)", matching the
+  name case-insensitively and writing back the name the charger listed; the
+  client does the same. The full variable list is **Unknown** until read from
+  a live charger.
+- `POST /api/ocpp/GetVariables` [F] with
   `{"getVariableData": [{"component": {"name": "..."}, "variable": {"name": "..."}}]}`
   → `data.getVariableResult` = list of `{component, variable, attributeValue, attributeStatus, attributeType?}`.
 
-## Writes
+## Writes [F]
 
 - **Current limit** — `POST /api/ocpp/SetVariables` with
 
@@ -123,7 +155,9 @@ Responses are **not** encrypted.
   `attributeStatus` `"Accepted"` means applied; `"Rejected"` (and anything
   else) means not applied, even though the envelope `code` is 200. This is
   what the firmware's own "Connector → Limit Current (A)" screen sends; it is
-  **not** `SetChargingStationInfo`.
+  **not** `SetChargingStationInfo`. The screen sends every writable connector
+  variable in one batch; the client sends only `MaxCurrent`. Whether the
+  charger accepts a batch of one is **Unknown** until the prototype runs.
 - `POST /api/SetChargingStationInfo` with `{"csInfo": {...whole csInfo...}}`
   edits the device identity (name, vendor, model, serial) and charging mode.
   **Do not use**: it rewrites identity fields Swtch relies on.
@@ -136,7 +170,7 @@ Responses are **not** encrypted.
 - `POST /api/ocpp/Reset` `{"evseId": 0, "type": "Local"}` reboots the charger;
   `POST /api/Recover` restores factory settings. **Never used.**
 
-## Pause and stop
+## Pause and stop [F]
 
 The firmware's UI has **no start, stop, suspend or availability command**. The
 full endpoint list is: AddLocalCards, DelLocalCards, GetChargingStationInfo,

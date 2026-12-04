@@ -37,6 +37,7 @@ async def session(socket_enabled: None) -> AsyncIterator[aiohttp.ClientSession]:
 async def charger(socket_enabled: None) -> AsyncIterator[FakeCharger]:
     async with FakeCharger() as charger:
         yield charger
+        assert charger.violations == []
 
 
 # --- parsing ----------------------------------------------------------------- #

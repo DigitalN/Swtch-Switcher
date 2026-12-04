@@ -90,15 +90,18 @@ class ChargerKeys:
 # The fake charger                                                            #
 # --------------------------------------------------------------------------- #
 
-# Endpoints the integration and the prototype must never call. The fake answers
-# them (so a mistake shows up as a recorded request, not a crash) and records them.
-FORBIDDEN_ENDPOINTS = frozenset(
+# The only API requests the integration and the prototype may make. Anything
+# else (and any SetVariables item that is not the connector's MaxCurrent) is
+# recorded in FakeCharger.violations. GETs outside /api/ are the web UI and its
+# assets, also allowed.
+ALLOWED_API_REQUESTS = frozenset(
     {
-        "/api/SetChargingMode",
-        "/api/SetChargingStationInfo",
-        "/api/ocpp/Reset",
-        "/api/Recover",
-        "/api/SetNetworkProfile",
+        ("GET", "/api/GetChargingStationInfo"),
+        ("GET", "/api/GetNetworkInfo"),
+        ("POST", "/api/Login"),
+        ("POST", "/api/ListComponents"),
+        ("POST", "/api/ocpp/GetVariables"),
+        ("POST", "/api/ocpp/SetVariables"),
     }
 )
 
@@ -141,15 +144,22 @@ class FakeCharger:
       would draw; the reported current is capped at max_current), voltage,
       meter (raw, in 0.1 Wh), max_current, ceiling, accept_zero,
       max_current_mutability ("ReadOnly" makes it unwritable),
-      has_max_current (False removes it), extra_variables, ocpp_variables.
-    - auth: username, password, token_lifetime, credentials_in_webui;
+      has_max_current (False removes it), max_current_name (the spelling
+      listed), ignore_writes (answer Accepted but keep the old value),
+      extra_variables, ocpp_variables.
+    - auth: username, password, token_lifetime, credentials_in_webui,
+      clock_skew (seconds the charger's clock is ahead; negative = behind),
+      auth_mode ("either" | "bearer" | "cookie": which token carrier counts);
       rotate() is a firmware update (new key, IV, optionally password; drops
       the token); invalidate_token() is "someone else logged in".
     - failure: unreachable (drop every connection), delay (seconds before
       answering), replies[path] = (http_status, text) to serve a canned reply.
     - records: login_count (successful logins), login_attempts, webui_fetches
-      (GETs of "/"), unauthorized_count (401s served), writes (setVariableData
-      items received, decrypted), requests (every "METHOD /path").
+      (GETs of "/"), asset_fetches, unauthorized_count (401s served), writes
+      (setVariableData items received, decrypted), requests (every
+      "METHOD /path"), violations (requests outside ALLOWED_API_REQUESTS and
+      SetVariables items other than ConnectorCtrlr/MaxCurrent on EVSE 1,
+      connector 1; assert it stays empty).
     """
 
     def __init__(
@@ -167,6 +177,8 @@ class FakeCharger:
         self.credentials_in_webui = True  # False: the JS carries no factory account
         self.token_lifetime = 3600.0  # seconds until a token's JWT exp
         self.login_failure_http_status = 200  # HTTP status of a "bad password" reply
+        self.clock_skew = 0.0  # seconds the charger's clock runs ahead of ours
+        self.auth_mode = "either"  # token carrier accepted: "either" | "bearer" | "cookie"
         self._asset_tag = secrets.token_hex(4)  # changes with every "firmware update"
 
         # --- status (GetChargingStationInfo) ------------------------------ #
@@ -194,6 +206,8 @@ class FakeCharger:
         self.max_current_attr_type: str | None = "Actual"
         self.max_current_mutability = "ReadWrite"
         self.has_max_current = True
+        self.max_current_name = "MaxCurrent"  # the spelling ListComponents lists
+        self.ignore_writes = False  # SetVariables says Accepted but changes nothing
         self.ceiling = 32  # SetVariables rejects MaxCurrent above this
         self.accept_zero = True  # SetVariables rejects MaxCurrent = 0 when False
         # Extra raw variables listed after MaxCurrent.
@@ -212,9 +226,11 @@ class FakeCharger:
         self.login_count = 0
         self.login_attempts = 0
         self.webui_fetches = 0
+        self.asset_fetches = 0
         self.unauthorized_count = 0
         self.writes: list[dict[str, Any]] = []
         self.requests: list[str] = []
+        self.violations: list[str] = []
 
         self._token: str | None = None
         self._token_exp = 0.0
@@ -277,9 +293,13 @@ class FakeCharger:
         """The one token the charger currently accepts (None after invalidation)."""
         return self._token
 
+    def now(self) -> float:
+        """The charger's clock."""
+        return time.time() + self.clock_skew
+
     @property
     def token_valid(self) -> bool:
-        return self._token is not None and time.time() < self._token_exp
+        return self._token is not None and self.now() < self._token_exp
 
     @property
     def reported_current(self) -> float:
@@ -293,6 +313,12 @@ class FakeCharger:
         self, request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
         self.requests.append(f"{request.method} {request.path}")
+        api = request.path.startswith("/api/")
+        if (api or request.method != "GET") and (
+            request.method,
+            request.path,
+        ) not in ALLOWED_API_REQUESTS:
+            self.violations.append(f"{request.method} {request.path}")
         if self.unreachable:
             if request.transport is not None:
                 request.transport.close()
@@ -305,8 +331,10 @@ class FakeCharger:
         return await handler(request)
 
     def _authorised(self, request: web.Request) -> bool:
-        header = request.headers.get("Authorization", "")
-        ok = self.token_valid and header == f"Bearer {self._token}"
+        bearer = request.headers.get("Authorization", "") == f"Bearer {self._token}"
+        cookie = request.cookies.get("Portal_TOKEN") == self._token
+        carried = {"either": bearer or cookie, "bearer": bearer, "cookie": cookie}[self.auth_mode]
+        ok = self.token_valid and carried
         if not ok:
             self.unauthorized_count += 1
         return ok
@@ -354,6 +382,7 @@ class FakeCharger:
 
     async def _asset(self, request: web.Request) -> web.Response:
         name = request.match_info["name"]
+        self.asset_fetches += 1
         tag = self._asset_tag
         if name == f"index-{tag}.js":
             text = (
@@ -396,7 +425,7 @@ class FakeCharger:
                 status=self.login_failure_http_status,
             )
         self.login_count += 1
-        self._token_exp = time.time() + self.token_lifetime
+        self._token_exp = self.now() + self.token_lifetime
         header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
         payload = _b64url(
             json.dumps(
@@ -466,7 +495,7 @@ class FakeCharger:
             return self._unauthorised()
         info = {
             "profile": self.network_profile,
-            "wifi": {"ssid": "home"},
+            "wifi": {"ssid": "home", "passwd": "hunter2-wifi"},
             "eth": {},
             "hotspot": {},
             "ifaceDetails": [{"name": "wlan0", "ip": "192.0.2.10", "dbm": -60, "isOnline": True}],
@@ -478,8 +507,8 @@ class FakeCharger:
         variables: list[dict[str, Any]] = []
         if self.has_max_current:
             variable: dict[str, Any] = {
-                "name": "MaxCurrent",
-                "value": str(int(self.max_current)),
+                "name": self.max_current_name,
+                "value": f"{self.max_current:g}",
                 "mutability": self.max_current_mutability,
             }
             if self.max_current_attr_type is not None:
@@ -509,9 +538,13 @@ class FakeCharger:
                 "component": item.get("component"),
                 "variable": item.get("variable"),
             }
-            if (component, variable) == ("ConnectorCtrlr", "MaxCurrent") and self.has_max_current:
+            if (
+                component == "ConnectorCtrlr"
+                and str(variable).lower() == "maxcurrent"
+                and self.has_max_current
+            ):
                 result |= {
-                    "attributeValue": str(int(self.max_current)),
+                    "attributeValue": f"{self.max_current:g}",
                     "attributeStatus": "Accepted",
                     "attributeType": self.max_current_attr_type,
                 }
@@ -529,7 +562,9 @@ class FakeCharger:
 
     def set_status_for(self, item: dict[str, Any]) -> str:
         """The attributeStatus SetVariables answers for one item (override to customise)."""
-        if item.get("variable", {}).get("name") != "MaxCurrent" or not self.has_max_current:
+        if str(item.get("variable", {}).get("name")).lower() != "maxcurrent" or not (
+            self.has_max_current
+        ):
             return "UnknownVariable"
         if item.get("component", {}).get("name") != "ConnectorCtrlr":
             return "UnknownComponent"
@@ -551,8 +586,9 @@ class FakeCharger:
         results = []
         for item in body.get("setVariableData", []) if isinstance(body, dict) else []:
             self.writes.append(item)
+            self._check_item(item)
             status = self.set_status_for(item)
-            if status == "Accepted":
+            if status == "Accepted" and not self.ignore_writes:
                 self.max_current = float(item["attributeValue"])
             results.append(
                 {
@@ -563,6 +599,19 @@ class FakeCharger:
             )
         return web.json_response(_envelope(200, "success", {"setVariableResult": results}))
 
+    def _check_item(self, item: Any) -> None:
+        """Record a violation for any write other than the connector's MaxCurrent."""
+        component = item.get("component") if isinstance(item, dict) else None
+        variable = item.get("variable") if isinstance(item, dict) else None
+        if (
+            not isinstance(component, dict)
+            or component.get("name") != "ConnectorCtrlr"
+            or component.get("evse") != {"id": 1, "connectorId": 1}
+            or not isinstance(variable, dict)
+            or str(variable.get("name")).lower() != "maxcurrent"
+        ):
+            self.violations.append(f"SetVariables item {json.dumps(item)}")
+
     async def _other_api(self, request: web.Request) -> web.Response:
-        # Recorded in self.requests by the middleware; FORBIDDEN_ENDPOINTS land here.
+        # Recorded in self.requests (and self.violations) by the middleware.
         return web.json_response(_envelope(404, "not handled by the fake"), status=404)

@@ -3,8 +3,6 @@
 The protocol is described in docs/protocol.md. This module is the one seam
 between the charger and everything else (the Home Assistant integration and the
 prototype tool): callers see only the methods and errors below.
-
-CONTRACT — this file's public surface is fixed; the bodies are being written.
 """
 
 from __future__ import annotations
@@ -34,6 +32,12 @@ _LOGGER = logging.getLogger(__name__)
 
 # Renew the token this long before its JWT exp (or halfway through a shorter life).
 TOKEN_RENEW_MARGIN = 300.0  # seconds
+# While logins keep being refused, re-read the web UI at most this often.
+WEBUI_REREAD_INTERVAL = 600.0  # seconds
+# The read-only GET endpoints async_get_raw may read.
+RAW_READ_ENDPOINTS = ("GetChargingStationInfo", "GetNetworkInfo")
+# The cookie the web UI sends the token in (alongside the Bearer header).
+TOKEN_COOKIE = "Portal_TOKEN"
 
 
 class ChargerError(Exception):
@@ -105,6 +109,7 @@ class ChargerClient:
         self._renew_at = 0.0  # time.time() after which the token is renewed first
         self._login_lock = asyncio.Lock()
         self._limit: CurrentLimit | None = None  # the last MaxCurrent read
+        self._last_reread: float | None = None  # time.monotonic() of the last re-read
 
     @property
     def host(self) -> str:
@@ -131,6 +136,17 @@ class ChargerClient:
             )
         return _parse_network(info)
 
+    async def async_get_raw(self, endpoint: str) -> dict[str, Any]:
+        """Return the raw data section of a read-only GET, for discovery and diagnostics.
+
+        endpoint: "GetChargingStationInfo" or "GetNetworkInfo" (anything else is
+        a ValueError). The reply can hold secrets (e.g. the Wi-Fi password):
+        redact it before showing it to anyone.
+        """
+        if endpoint not in RAW_READ_ENDPOINTS:
+            raise ValueError(f"not a raw read endpoint: {endpoint!r}")
+        return await self._async_call("GET", f"/api/{endpoint}")
+
     async def async_get_current_limit(self) -> CurrentLimit:
         """Read the connector's MaxCurrent via POST /api/ListComponents.
 
@@ -138,11 +154,16 @@ class ChargerClient:
         """
         variables = await self.async_list_connector_variables()
         for variable in variables:
-            if isinstance(variable, dict) and variable.get("name") == CURRENT_LIMIT_VARIABLE:
+            if not isinstance(variable, dict):
+                continue
+            name = variable.get("name")
+            # The firmware matches the name case-insensitively, as we do.
+            if isinstance(name, str) and name.lower() == CURRENT_LIMIT_VARIABLE.lower():
                 limit = CurrentLimit(
                     amps=_float(variable.get("value")),
                     attribute_type=_str(variable.get("attrType")),
                     writable=variable.get("mutability") != "ReadOnly",
+                    variable_name=name,
                 )
                 self._limit = limit
                 return limit
@@ -173,7 +194,7 @@ class ChargerClient:
         if limit.attribute_type is not None:
             item["attributeType"] = limit.attribute_type
         item["attributeValue"] = int(amps)
-        item["variable"] = {"name": CURRENT_LIMIT_VARIABLE}
+        item["variable"] = {"name": limit.variable_name}
         item["component"] = {
             "name": CURRENT_LIMIT_COMPONENT,
             "evse": {"id": EVSE_ID, "connectorId": CONNECTOR_ID},
@@ -260,7 +281,9 @@ class ChargerClient:
         """Send one request (encrypting a POST body); return (HTTP status, text)."""
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if token is not None:
+            # As the web UI does: the token as a Bearer header and as a cookie.
             headers["Authorization"] = f"Bearer {token}"
+            headers["Cookie"] = f"{TOKEN_COOKIE}={token}"
         data: str | None = None
         if method == "POST":
             # Encrypted per attempt: a re-login may have brought new settings.
@@ -367,6 +390,13 @@ class ChargerClient:
         except _LoginRejected as first:
             if fetched_now:
                 raise first.error() from None
+            now = time.monotonic()
+            if self._last_reread is not None and now - self._last_reread < WEBUI_REREAD_INTERVAL:
+                raise first.error(
+                    "; the web UI was re-read less than "
+                    f"{WEBUI_REREAD_INTERVAL / 60:g} minutes ago, so not re-reading it yet"
+                ) from None
+            self._last_reread = now
             _LOGGER.debug(
                 "Login to the charger at %s rejected (%s); re-reading its web UI",
                 self._host,
@@ -426,8 +456,10 @@ class ChargerClient:
             raise _LoginRejected(self._host, f"user {username!r} refused ({detail})", auth=True)
         now = time.time()
         exp = _jwt_exp(token)
-        if exp is None:
-            self._renew_at = math.inf  # no expiry known: rely on HTTP 401
+        if exp is None or exp <= now:
+            # No expiry, or one already past by our clock (the charger's clock is
+            # off): ignore it and rely on HTTP 401, as the firmware's own UI does.
+            self._renew_at = math.inf
         else:
             self._renew_at = exp - min(TOKEN_RENEW_MARGIN, max(exp - now, 0.0) / 2)
         self._token = token
@@ -539,5 +571,8 @@ def _parse_network(info: dict[str, Any]) -> NetworkStatus:
         ocpp_url=_str(profile.get("ocppCsmsUrl")),
         ocpp_version=_str(profile.get("ocppVersion")),
         security_profile=_int(profile.get("securityProfile")),
-        ocpp_online=_bool(profile.get("isOcppOnline")),
+        # The live reply says isOcppOnline; the firmware's page JS reads is_ocpp_online.
+        ocpp_online=_bool(
+            profile["isOcppOnline"] if "isOcppOnline" in profile else profile.get("is_ocpp_online")
+        ),
     )

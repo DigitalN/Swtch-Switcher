@@ -67,7 +67,8 @@ reference, read from the firmware's own web UI code, is
 - **Health:** a "charger link" connectivity binary_sensor and a "link status"
   sensor (connected / auth_failed / unreachable / api_error), always available,
   for the owner to alert on. `api_error` means the charger answered in a shape
-  we don't recognise — what a Swtch firmware change looks like.
+  we don't recognise, or the current limit can't be read (monitoring carries
+  on, control doesn't) — what a Swtch firmware change looks like.
 - **Also:** a "Swtch network" connectivity binary_sensor (the charger's own link
   to Swtch, which is what keeps rewards paying) and a "plugged in" binary_sensor.
 

@@ -20,9 +20,10 @@ PLATFORMS: list[Platform] = [
 async def async_setup_entry(hass: HomeAssistant, entry: SwtchConfigEntry) -> bool:
     """Set up the charger.
 
-    Never waits for the charger to answer: the link entities exist to tell the
-    owner when it does not, so the platforms are set up whatever the first
-    poll finds, and polling carries on.
+    Runs one first poll, which can take up to the client's request timeout,
+    but never fails or retries setup because of it: the link entities exist
+    to tell the owner when the charger does not answer, so the platforms are
+    set up whatever that poll finds, and polling carries on.
     """
     client = ChargerClient(
         async_get_clientsession(hass),

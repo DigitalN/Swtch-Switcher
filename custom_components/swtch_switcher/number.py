@@ -11,6 +11,9 @@ from .const import MIN_CURRENT
 from .coordinator import SwtchConfigEntry, SwtchCoordinator
 from .entity import SwtchEntity
 
+# Writes to the charger go one at a time.
+PARALLEL_UPDATES = 1
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -32,7 +35,7 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
     def __init__(self, coordinator: SwtchCoordinator) -> None:
         """Create the number; its maximum is the hardware ceiling option."""
         super().__init__(coordinator, "current_limit")
-        self._attr_native_max_value = coordinator.max_current
+        self._attr_native_max_value = coordinator.current_ceiling
 
     @property
     def available(self) -> bool:

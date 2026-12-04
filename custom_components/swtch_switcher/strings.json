@@ -16,13 +16,17 @@
         }
       },
       "reconfigure": {
-        "title": "Change the charger's address",
-        "description": "Use this when the charger got a new address on your network.",
+        "title": "Change the charger's connection",
+        "description": "Use this when the charger got a new address on your network, or to change the login. Leave the username and password blank to use the charger's factory account, which Swtch-Switcher reads from the charger itself.",
         "data": {
-          "host": "Host"
+          "host": "Host",
+          "username": "Username",
+          "password": "Password"
         },
         "data_description": {
-          "host": "New IP address or hostname of the same charger."
+          "host": "IP address or hostname of the same charger on your network.",
+          "username": "Only if you changed the charger's local login. Leave blank otherwise.",
+          "password": "Only if you changed the charger's local login. Leave blank otherwise."
         }
       }
     },
@@ -34,7 +38,7 @@
     },
     "abort": {
       "already_configured": "This charger is already set up.",
-      "reconfigure_successful": "The charger's address was updated.",
+      "reconfigure_successful": "The charger's connection was updated.",
       "wrong_charger": "That address belongs to a different charger: its serial number does not match."
     }
   },
@@ -44,11 +48,11 @@
         "title": "Charger options",
         "data": {
           "scan_interval": "Polling interval (seconds)",
-          "max_current": "Hardware ceiling (A)"
+          "current_ceiling": "Hardware ceiling (A)"
         },
         "data_description": {
           "scan_interval": "How often Home Assistant reads the charger.",
-          "max_current": "The DIP-switch setting inside the charger. The current limit can never be set above it."
+          "current_ceiling": "The DIP-switch setting inside the charger. The current limit can never be set above it."
         }
       }
     }

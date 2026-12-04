@@ -53,14 +53,24 @@ async def test_link_status_follows_every_poll(hass: HomeAssistant, charger: Fake
 async def test_a_link_change_is_logged_once_not_every_poll(
     hass: HomeAssistant, charger: FakeCharger, caplog: pytest.LogCaptureFixture
 ) -> None:
+    def logged(text: str) -> list[str]:
+        return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
     await setup_entry(hass)
     charger.error = ChargerUnreachable("timed out")
-
     for _ in range(3):
         await next_poll(hass)
 
-    warnings = [r for r in caplog.records if "unreachable" in r.getMessage()]
-    assert len(warnings) == 1
+    assert len(logged("timed out")) == 1
+    assert "unreachable" in logged("timed out")[0]
+
+    # From one failure to another: Home Assistant stays quiet, so we say it.
+    charger.error = ChargerAuthError("login refused")
+    for _ in range(3):
+        await next_poll(hass)
+
+    assert len(logged("login refused")) == 1
+    assert "auth_failed" in logged("login refused")[0]
 
 
 async def test_a_charger_that_will_not_give_its_current_limit_is_still_read(
@@ -71,15 +81,19 @@ async def test_a_charger_that_will_not_give_its_current_limit_is_still_read(
     await next_poll(hass)
     await next_poll(hass)
 
-    assert hass.states.get(LINK_STATUS).state == "connected"
+    # Control is gone, so the health entities say so; monitoring carries on.
+    assert hass.states.get(LINK_STATUS).state == "api_error"
+    assert hass.states.get(LINK).state == STATE_OFF
     assert hass.states.get(CURRENT).state == "31.5"
     assert hass.states.get(CURRENT_LIMIT).state == STATE_UNAVAILABLE
     assert hass.states.get(PAUSE).state == STATE_UNAVAILABLE
-    assert len([r for r in caplog.records if "current limit" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records if "no MaxCurrent variable" in r.getMessage()]) == 1
 
     charger.limit_error = None
     await next_poll(hass)
 
+    assert hass.states.get(LINK_STATUS).state == "connected"
+    assert hass.states.get(LINK).state == STATE_ON
     assert hass.states.get(CURRENT_LIMIT).state == "16.0"
     assert hass.states.get(PAUSE).state == STATE_OFF
 
