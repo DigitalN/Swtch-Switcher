@@ -14,13 +14,12 @@ Commands:
                few plausible OCPP variables, to reveal what is still unknown.
                Paste its output back to the developers.
   test-limit   Sets the current limit (the connector's RealCurrentLimit) to
-               --amps N (6..--ceiling), watches the car's draw, the setting's
-               read-back and the effective limit (MaxCurrent, which the
-               firmware derives as min(MaxHardCurrent, RealCurrentLimit)),
-               ALWAYS restores the original setting exactly (e.g. 48 A, even
-               above the ceiling) and checks it read back, and prints a
-               verdict: HOLDS, NOT APPLIED, REVERTED, NO EFFECT, SESSION ENDED
-               or INCONCLUSIVE, noting whether the effective limit followed.
+               --amps N (6..--ceiling), watches the car's draw and the
+               setting's read-back (MaxCurrent is printed too, for the record:
+               on v1.3.57.1 it mirrors the DIP switch), ALWAYS restores the
+               original setting exactly (e.g. 48 A, even above the ceiling)
+               and checks it read back, and prints a verdict: HOLDS, NOT
+               APPLIED, REVERTED, NO EFFECT, SESSION ENDED or INCONCLUSIVE.
   test-pause   The same with 0 A: does the draw go to ~0 with the session open?
   restore      Sets the current limit to --amps N. For manual recovery only.
 
@@ -231,7 +230,7 @@ class Sample:
     current: float | None  # A drawn
     voltage: float | None
     limit: float | None  # the setting read back (RealCurrentLimit)
-    effective: float | None = None  # the limit in effect read back (MaxCurrent)
+    max_current: float | None = None  # MaxCurrent read back (mirrors the DIP switch)
 
 
 def _session_open(sample: Sample) -> bool:
@@ -243,25 +242,7 @@ def _session_open(sample: Sample) -> bool:
 
 def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
     """Decide what a test showed (target 0 is a pause test), from the setting's
-    read-back and the draw; then note what the effective limit did."""
-    verdict, reason = _judge_setting(target, baseline, samples)
-    return verdict, reason + _effective_note(target, baseline, samples)
-
-
-def _effective_note(target: int, baseline: Sample, samples: Sequence[Sample]) -> str:
-    known = [s.effective for s in samples if s.effective is not None]
-    if not known:
-        return ""
-    last = known[-1]
-    if last == target:
-        return f"; effective limit followed ({target} A)"
-    if last == baseline.effective:
-        return f"; effective limit stayed {last:g} A"
-    return f"; effective limit went to {last:g} A"
-
-
-def _judge_setting(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
-    """judge() on the setting's read-back and the draw. target 0 is a pause test.
+    read-back and the draw: the draw is the evidence.
 
     baseline: the reading just before the limit was set; samples: the polls after.
     """
@@ -356,7 +337,7 @@ def _line(sample: Sample) -> str:
         f"{time.strftime('%H:%M:%S')}  +{sample.elapsed:5.1f}s  "
         f"status={sample.connector_status or '?'}  plugged={plugged}  "
         f"current={_fmt(sample.current, 'A')}  voltage={_fmt(sample.voltage, 'V')}  "
-        f"setting={_fmt(sample.limit, 'A')}  effective={_fmt(sample.effective, 'A')}"
+        f"setting={_fmt(sample.limit, 'A')}  MaxCurrent={_fmt(sample.max_current, 'A')}"
     )
 
 
@@ -370,7 +351,7 @@ async def _sample(client: ChargerApi, elapsed: float) -> Sample:
         current=status.current,
         voltage=status.voltage,
         limit=limit.amps,
-        effective=limit.effective_amps,
+        max_current=limit.max_current_amps,
     )
 
 
@@ -528,7 +509,7 @@ async def run_override_test(
         status.current,
         status.voltage,
         original.amps,
-        original.effective_amps,
+        original.max_current_amps,
     )
     out(f"Before: {_line(baseline)}")
 
@@ -536,8 +517,7 @@ async def run_override_test(
     action = "PAUSE charging (0 A)" if target == 0 else f"set the current limit to {target} A"
     prompt = (
         f"This will {action} ({name}) on the charger at {host} for {watch:g} s, then "
-        f"restore {name} to {original_amps} A (limit in effect now: "
-        f"{_fmt(original.effective_amps, 'A')}). Type 'yes' to continue: "
+        f"restore {name} to {original_amps} A. Type 'yes' to continue: "
     )
     if not yes:
         asked = confirm or (lambda text: input(text).strip().lower() == "yes")
@@ -646,7 +626,7 @@ async def discover(client: ChargerApi, *, out: Out = safe_print) -> None:
     )
     await section("Status as the integration reads it", status)
     await section("Network as the integration reads it", network)
-    await section("Current limit (RealCurrentLimit, effective MaxCurrent)", limit)
+    await section("Current limit (RealCurrentLimit, with MaxCurrent and MaxHardCurrent)", limit)
     out("\n== OCPP variables (ocpp/GetVariables, one at a time) ==")
     for component, variable in PLAUSIBLE_VARIABLES:
         try:

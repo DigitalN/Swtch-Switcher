@@ -37,11 +37,12 @@ WEBUI_REREAD_INTERVAL = 600.0  # seconds
 # found): wait this long before the next, doubling up to WEBUI_REREAD_INTERVAL.
 WEBUI_REREAD_BACKOFF = 60.0  # seconds
 # The connector variables of the current limit (names matched case-insensitively).
-# The live firmware (v1.3.57.1) lists RealCurrentLimit as the settable soft limit
-# and MaxCurrent, read-only, as the limit in effect: min(MaxHardCurrent,
-# RealCurrentLimit, ...). Firmware without RealCurrentLimit: MaxCurrent is the limit.
+# The live firmware (v1.3.57.1) lists RealCurrentLimit as the settable limit (it
+# holds the car's draw, verified live) and MaxCurrent, read-only, which mirrors
+# the DIP-switch ceiling and does not follow the setting. Firmware without
+# RealCurrentLimit: MaxCurrent is taken as the limit.
 SETTABLE_LIMIT_VARIABLE = "RealCurrentLimit"
-EFFECTIVE_LIMIT_VARIABLE = "MaxCurrent"
+MAX_CURRENT_VARIABLE = "MaxCurrent"
 HARDWARE_CEILING_VARIABLE = "MaxHardCurrent"
 
 # The read-only GET endpoints async_get_raw may read.
@@ -166,7 +167,7 @@ class ChargerClient:
         """Read the connector's current limit via POST /api/ListComponents.
 
         The settable limit is RealCurrentLimit (MaxCurrent on firmware without
-        it); MaxCurrent and MaxHardCurrent fill effective_amps and
+        it); MaxCurrent and MaxHardCurrent fill max_current_amps and
         hardware_ceiling. Raises ChargerProtocolError if neither limit variable
         is listed.
         """
@@ -177,21 +178,23 @@ class ChargerClient:
             if isinstance(name, str):
                 by_name.setdefault(name.lower(), variable)
         settable = by_name.get(SETTABLE_LIMIT_VARIABLE.lower())
-        effective = by_name.get(EFFECTIVE_LIMIT_VARIABLE.lower())
+        max_current = by_name.get(MAX_CURRENT_VARIABLE.lower())
         ceiling = by_name.get(HARDWARE_CEILING_VARIABLE.lower())
-        limit_variable = settable if settable is not None else effective
+        limit_variable = settable if settable is not None else max_current
         if limit_variable is None:
             names = ", ".join(str(v.get("name")) for v in variables if isinstance(v, dict))
             raise ChargerProtocolError(
                 f"Charger at {self._host} lists neither {SETTABLE_LIMIT_VARIABLE} nor "
-                f"{EFFECTIVE_LIMIT_VARIABLE} on its connector (it lists: {names or 'nothing'})"
+                f"{MAX_CURRENT_VARIABLE} on its connector (it lists: {names or 'nothing'})"
             )
         limit = CurrentLimit(
             amps=_float(limit_variable.get("value")),
             attribute_type=_str(limit_variable.get("attrType")),
             writable=limit_variable.get("mutability") != "ReadOnly",
             variable_name=str(limit_variable["name"]),
-            effective_amps=_float(effective.get("value")) if effective is not None else None,
+            max_current_amps=(
+                _float(max_current.get("value")) if max_current is not None else None
+            ),
             hardware_ceiling=_float(ceiling.get("value")) if ceiling is not None else None,
         )
         self._limit = limit

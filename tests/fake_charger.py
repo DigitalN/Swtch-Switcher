@@ -141,13 +141,14 @@ class FakeCharger:
     comments in __init__ for the full list; the common ones:
 
     - state: connector_status, availability, plugged_in, current (what the car
-      would draw; the reported current is capped at the effective limit),
+      would draw; the reported current is capped at min(RealCurrentLimit,
+      MaxHardCurrent), as verified live),
       voltage, meter (raw, in 0.1 Wh).
     - current limit, modelled on the live charger (firmware v1.3.57.1, DIP
       switch at 32 A): real_current_limit (RealCurrentLimit, the settable soft
       limit, default 48), max_hard_current (MaxHardCurrent, the DIP switch, 32),
-      max_soft_current (48), and MaxCurrent = min(MaxHardCurrent,
-      RealCurrentLimit), read-only (effective_limit). Knobs: limit_mutability
+      max_soft_current (48), and MaxCurrent, read-only, which mirrors
+      MaxHardCurrent (live: it does not follow the setting). Knobs: limit_mutability
       ("ReadOnly" makes RealCurrentLimit unwritable), limit_attr_type,
       limit_name (the spelling listed), has_real_current_limit (False: older
       firmware where MaxCurrent itself is the limit, worth legacy_max_current,
@@ -327,14 +328,21 @@ class FakeCharger:
 
     @property
     def reported_current(self) -> float:
-        """The current the charger reports: the car's draw capped at the effective limit."""
-        return min(self.current, self.effective_limit)
+        """The current the charger reports: the car's draw capped at the limit in force."""
+        return min(self.current, self.limit_in_force)
 
     @property
-    def effective_limit(self) -> float:
-        """MaxCurrent: min(MaxHardCurrent, RealCurrentLimit), or the legacy value."""
+    def limit_in_force(self) -> float:
+        """What holds the draw: min(RealCurrentLimit, MaxHardCurrent), or the legacy value."""
         if self.has_real_current_limit:
             return min(self.max_hard_current, self.real_current_limit)
+        return self.legacy_max_current
+
+    @property
+    def max_current_value(self) -> float:
+        """What MaxCurrent reads: the DIP switch (live), or the legacy limit."""
+        if self.has_real_current_limit:
+            return self.max_hard_current
         return self.legacy_max_current
 
     @property
@@ -596,7 +604,7 @@ class FakeCharger:
             variables.append(limit)
         if self.has_max_current:
             variables.append(
-                variable("MaxCurrent", f"{self.effective_limit:g}", self.max_current_mutability)
+                variable("MaxCurrent", f"{self.max_current_value:g}", self.max_current_mutability)
             )
         variables.append(variable("MaxSoftCurrent", f"{self.max_soft_current:g}", "ReadOnly"))
         variables.extend(self.extra_variables)
@@ -611,7 +619,7 @@ class FakeCharger:
         if self.has_real_current_limit:
             values["realcurrentlimit"] = self.real_current_limit
         if self.has_max_current:
-            values["maxcurrent"] = self.effective_limit
+            values["maxcurrent"] = self.max_current_value
         return values.get(name.lower())
 
     async def _list_components(self, request: web.Request) -> web.Response:

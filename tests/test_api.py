@@ -169,27 +169,28 @@ async def test_network_parsing_is_tolerant(client: ChargerClient, charger: FakeC
 # --- connector variables -------------------------------------------------------- #
 
 
-async def test_current_limit_is_real_current_limit_with_effective_and_ceiling(
+async def test_current_limit_is_real_current_limit_with_max_current_and_ceiling(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
     # As on the live charger: RealCurrentLimit 48 (settable), DIP switch 32,
-    # MaxCurrent = min(32, 48) = 32 in effect.
+    # MaxCurrent 32 (it mirrors the DIP switch).
     assert await client.async_get_current_limit() == CurrentLimit(
         amps=48.0,
         attribute_type="Actual",
         writable=True,
         variable_name="RealCurrentLimit",
-        effective_amps=32.0,
+        max_current_amps=32.0,
         hardware_ceiling=32.0,
     )
 
 
-async def test_effective_limit_follows_a_lower_setting(
+async def test_max_current_mirrors_the_dip_switch_not_the_setting(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
+    # Live v1.3.57.1: MaxCurrent read 32 with RealCurrentLimit at 12 and at 24.
     charger.real_current_limit = 16
     limit = await client.async_get_current_limit()
-    assert (limit.amps, limit.effective_amps, limit.hardware_ceiling) == (16.0, 16.0, 32.0)
+    assert (limit.amps, limit.max_current_amps, limit.hardware_ceiling) == (16.0, 32.0, 32.0)
 
 
 async def test_read_only_current_limit_is_not_writable(
@@ -212,7 +213,7 @@ async def test_firmware_without_real_current_limit_falls_back_to_max_current(
         attribute_type="Actual",
         writable=True,
         variable_name="MaxCurrent",
-        effective_amps=24.0,
+        max_current_amps=24.0,
         hardware_ceiling=32.0,
     )
 
@@ -239,7 +240,7 @@ async def test_unparsable_current_limit_value_is_none(
     charger.has_max_current = False
     charger.extra_variables = [{"name": "RealCurrentLimit", "value": "", "mutability": "ReadWrite"}]
     limit = await client.async_get_current_limit()
-    assert (limit.amps, limit.effective_amps, limit.writable) == (None, None, True)
+    assert (limit.amps, limit.max_current_amps, limit.writable) == (None, None, True)
 
 
 async def test_list_connector_variables_returns_the_raw_list(
@@ -307,16 +308,18 @@ async def test_set_current_limit_sends_the_firmware_body(
         }
     ]
     limit = await client.async_get_current_limit()
-    assert (limit.amps, limit.effective_amps) == (16.0, 16.0)
+    assert (limit.amps, limit.max_current_amps) == (16.0, 32.0)
     assert "POST /api/ocpp/SetVariables" in charger.requests
 
 
-async def test_setting_above_the_dip_switch_leaves_the_effective_limit_at_the_ceiling(
+async def test_draw_is_capped_at_the_lower_of_setting_and_dip_switch(
     client: ChargerClient, charger: FakeCharger
 ) -> None:
+    charger.current = 40  # what the car would draw
     await client.async_set_current_limit(40)
-    limit = await client.async_get_current_limit()
-    assert (limit.amps, limit.effective_amps) == (40.0, 32.0)
+    assert (await client.async_get_status()).current == 32.0  # the DIP switch caps it
+    await client.async_set_current_limit(12)
+    assert (await client.async_get_status()).current == 12.0
 
 
 async def test_set_uses_the_attr_type_from_the_last_read(

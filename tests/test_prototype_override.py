@@ -599,31 +599,25 @@ async def test_restore_gives_up_after_its_window(
 # --- RealCurrentLimit (live firmware) ----------------------------------------------- #
 
 
-def test_verdict_notes_when_the_effective_limit_followed() -> None:
-    baseline = Sample(0, "Charging", True, 31.5, 240.0, 48, 32)
-    samples = [Sample(5, "Charging", True, 16.2, 240.0, 16, 16)]
-    verdict, reason = tool.judge(16, baseline, samples)
+def test_verdict_rests_on_the_draw_not_on_max_current() -> None:
+    # Live v1.3.57.1: MaxCurrent stayed 32 while the setting (12 A) held the draw.
+    baseline = Sample(0, "Charging", True, 31.6, 240.0, 48, 32)
+    samples = [Sample(10, "Charging", True, 11.7, 240.0, 12, 32)]
+    verdict, reason = tool.judge(12, baseline, samples)
     assert verdict is Verdict.HOLDS
-    assert "effective limit followed (16 A)" in reason
+    assert "effective" not in reason
+    assert "MaxCurrent" not in reason
 
 
-def test_verdict_notes_when_the_effective_limit_stayed() -> None:
-    baseline = Sample(0, "Charging", True, 31.5, 240.0, 48, 32)
-    samples = [Sample(5, "Charging", True, 31.4, 240.0, 16, 32)]
-    verdict, reason = tool.judge(16, baseline, samples)
-    assert verdict is Verdict.NO_EFFECT
-    assert "effective limit stayed 32 A" in reason
-
-
-async def test_samples_print_the_setting_and_the_effective_limit(
+async def test_samples_print_the_setting_and_max_current(
     session: aiohttp.ClientSession, charger: FakeCharger
 ) -> None:
     lines: list[str] = []
     await tool.run_override_test(
         _client(session, charger), 16, watch=0.02, interval=0.01, out=lines.append, yes=True
     )
-    assert any("setting=48 A" in line and "effective=32 A" in line for line in lines)  # before
-    assert any("setting=16 A" in line and "effective=16 A" in line for line in lines)
+    assert any("setting=48 A" in line and "MaxCurrent=32 A" in line for line in lines)  # before
+    assert any("setting=16 A" in line and "MaxCurrent=32 A" in line for line in lines)
     assert charger.real_current_limit == 48  # restored exactly, above the 32 A ceiling
 
 

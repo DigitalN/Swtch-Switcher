@@ -94,9 +94,15 @@ at a chosen moment.
 4. Package for HACS; document install.
 
 _Status, 2026-12-04:_ the prototype tool (`tools/prototype_override.py`) and
-the integration (steps 2–4) are built and tested against a fake charger. The
-go/no-go still stands: the current limit and pause are unproven on the real
-charger until the owner runs the prototype's `test-limit` and `test-pause`.
+the integration (steps 2–4) are built and tested against a fake charger.
+
+**Go, for the current limit.** On the real charger, in OCPP mode under Swtch,
+a local write of the connector's `RealCurrentLimit` took the car from 31.6 A
+to 11.7 A and to 23.7 A within seconds and held for minutes, confirmed by the
+home inverter's load power ([protocol.md](protocol.md)). The assumption holds
+for the current limit. Pause (0 A) is still unproven until `test-pause` runs;
+whether Swtch ever re-asserts the limit over hours or across sessions is the
+next thing to watch.
 
 ## Open risks
 

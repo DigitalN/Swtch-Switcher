@@ -143,14 +143,27 @@ Responses are **not** encrypted.
   | `ConnectorType` | `J1772` | ReadWrite | option list NACS / J1772 / J1772NTC |
   | `MaxHardCurrent` | 32 | ReadOnly | the DIP-switch hardware ceiling |
   | `MaxSoftCurrent` | 48 | ReadOnly | **Inference**: the model's highest rating |
-  | `MaxCurrent` | 32 | ReadOnly | **Inference**: the limit in effect, the lowest of the others |
+  | `MaxCurrent` | 32 | ReadOnly | mirrors the hardware ceiling: it stayed 32 while `RealCurrentLimit` was 12 and 24 [L] |
   | **`RealCurrentLimit`** | 48 | **ReadWrite** | the settable current limit; also an OCPP 1.6 configuration key (`ocpp16key`), so Swtch can read and change it too |
   | `QRCodeURL`, `EVSEID` | empty | ReadWrite | display settings, hidden in the UI |
 
   So `MaxCurrent` is **not** settable on this charger: the current limit is
-  `RealCurrentLimit`, and `MaxCurrent` is read back to see what is in effect.
-  The client writes `RealCurrentLimit`, and falls back to `MaxCurrent` only on
-  a charger that lists no `RealCurrentLimit`.
+  `RealCurrentLimit`. The client writes `RealCurrentLimit`, and falls back to
+  `MaxCurrent` only on a charger that lists no `RealCurrentLimit`.
+
+  **Proven live, 2026-12-04** (prototype `test-limit`, car charging, charger in
+  OCPP mode under Swtch; the home inverter's load power measured
+  independently):
+
+  | `RealCurrentLimit` | Car's draw | Inverter load | Held for |
+  | --- | --- | --- | --- |
+  | 48 (32 A DIP in force) | 31.6 A | 7,549 W | — |
+  | 12 | 11.7 A within 10 s | 2,859 W | 2.5 min, read back unchanged |
+  | 24 | 23.7 A within 10 s | 5,800 W | 2.5 min, read back unchanged |
+
+  A local `RealCurrentLimit` write takes effect at once and Swtch does not put
+  its own value back, at least over minutes. The effective limit is the lower
+  of `RealCurrentLimit` and the DIP-switch ceiling.
 - `POST /api/ocpp/GetVariables` [F] with
   `{"getVariableData": [{"component": {"name": "..."}, "variable": {"name": "..."}}]}`
   → `data.getVariableResult` = list of `{component, variable, attributeValue, attributeStatus, attributeType?}`.
