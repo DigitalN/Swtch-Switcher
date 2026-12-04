@@ -40,9 +40,8 @@ counted per session.
 
 The maximum current (amps) the charger offers the car. Setting it lower than the
 circuit's rating is how charging speed is throttled. It cannot exceed the
-charger's **DIP-switch hardware ceiling** (currently 32 A) — a physical setting
-inside the case, out of scope to change — and below 6 A the charger stops
-charging (see Pause). The firmware stores it as the connector's
+charger's **ceiling** (see Ceiling), and below 6 A the charger stops charging
+(see Pause). The firmware stores it as the connector's
 `RealCurrentLimit`, which can hold a value above the ceiling (48 A from the
 factory); the limit in force is then the ceiling. In code, "current limit"
 means the value the owner sets, never more than the ceiling.
@@ -50,6 +49,15 @@ means the value the owner sets, never more than the ceiling.
 _Avoid:_ "amperage" in UI (use "current" or "amps"); "setting" or "max
 current" for the current limit (`MaxCurrent` is a different, read-only firmware
 variable that mirrors the ceiling).
+
+## Ceiling
+
+The most current the charger will ever offer, set by a DIP switch inside its
+case when it is installed (32 A on the owner's charger). The current limit
+moves within it; changing the ceiling itself is out of scope.
+
+_Avoid:_ "DIP-switch setting", "maximum" or "max current" for it (`MaxCurrent`
+is a firmware variable, not this concept's name).
 
 ## Pause
 
