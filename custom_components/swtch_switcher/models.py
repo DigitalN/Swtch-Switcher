@@ -40,7 +40,13 @@ class ChargerStatus:
 
     @property
     def power_w(self) -> float | None:
-        """Power in W (single phase: volts x amps), or None if either is unknown."""
+        """Power in W (single phase: volts x amps), or None if either is unknown.
+
+        No current means no power, even when the voltage is unknown (the charger
+        reports no trustworthy voltage while not charging).
+        """
+        if self.current == 0:
+            return 0.0
         if self.current is None or self.voltage is None:
             return None
         return self.current * self.voltage
@@ -66,7 +72,9 @@ class CurrentLimit:
     the DIP-switch ceiling (verified live on v1.3.57.1).
     """
 
-    amps: float | None  # the settable limit in A; 0 means paused; None if unparsable
+    # The settable limit in A (None if unparsable). Under MIN_CURRENT the charger
+    # suspends charging (paused); the integration pauses at PAUSE_CURRENT (1 A).
+    amps: float | None
     attribute_type: str | None  # its attrType, echoed back when setting it
     writable: bool  # False when its mutability is "ReadOnly"
     # Its name as the charger lists it (matched case-insensitively); written back as is.

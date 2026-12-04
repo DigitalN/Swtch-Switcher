@@ -41,10 +41,11 @@ reference, read from the firmware's own web UI code, is
 - `GetNetworkInfo` — backend URL, OCPP version, security profile, whether the
   Swtch link is online.
 - `ListComponents` + `ocpp/SetVariables` — read and set the connector's
-  **`MaxCurrent`** (the current limit). This is what the firmware's own
-  "Limit Current (A)" screen does. _(Corrected 2026-12-04: an earlier read
-  took `SetChargingStationInfo` for the current-limit call. It edits the
-  device's identity and charging mode instead, so we never send it.)_
+  **`RealCurrentLimit`** (the settable current limit; the limit in force is
+  the lower of it and the DIP-switch ceiling, `MaxHardCurrent`). _(Corrected
+  twice on 2026-12-04: an earlier read took `SetChargingStationInfo` for the
+  current-limit call, which edits the device's identity instead; then the
+  live charger showed `MaxCurrent` is read-only and mirrors the DIP switch.)_
 - `SetChargingMode` — switches between OCPP, local plug-and-charge and local
   card. Leaving OCPP takes Swtch out of authorising sessions, so it is **not**
   used for pause or stop.
@@ -72,15 +73,15 @@ reference, read from the firmware's own web UI code, is
 - **Also:** a "Swtch network" connectivity binary_sensor (the charger's own link
   to Swtch, which is what keeps rewards paying) and a "plugged in" binary_sensor.
 
-## The one unproven assumption
+## The one assumption — proven 2026-12-04
 
-That a current or mode change sent **locally** overrides Swtch while the charger
-is in OCPP mode, instead of Swtch stamping its own value back. Everything rests
-on this.
+That a current change sent **locally** overrides Swtch while the charger is in
+OCPP mode, instead of Swtch stamping its own value back. Everything rested on
+this; the live test below confirmed it for the current limit and for pause.
 
 **Prototype first.** Before building the integration, a throwaway prototype
 (see the `prototype` skill) does exactly one thing: with the car plugged in,
-set `maxCurrent` low via the local API and confirm the car's draw actually
+set the current limit low via the local API and confirm the car's draw actually
 drops and holds. If it doesn't, ADR 0002 reopens (relay fallback, or revisit the
 car route). A control write to a live charger is deliberate and owner-authorised,
 at a chosen moment.
@@ -115,8 +116,11 @@ across sessions is the next thing to watch.
   and could change or lock the local API.
 - Swtch may re-assert its own OCPP charging profile; the prototype tells us
   whether local settings win, lose, or need re-sending.
-- The exact firmware calls for pause vs stop are not yet known. Pause is built
-  as a 0 A current limit; stop has no known local call.
+- Stop has no known local call. Pause is a 1 A current limit, which makes the
+  charger suspend the session itself (proven live).
+- Swtch can read and change `RealCurrentLimit` (it is also an OCPP 1.6
+  configuration key). It did not change it during the live tests; whether it
+  ever does over hours or across sessions is still to watch.
 - The charger's reported status may lag reality; confirm against live behaviour.
 
 ## Out of scope

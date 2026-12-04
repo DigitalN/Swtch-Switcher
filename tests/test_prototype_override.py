@@ -211,8 +211,8 @@ async def test_test_limit_end_to_end_holds_and_restores(
     )
 
     assert verdict is Verdict.HOLDS
-    assert [w["attributeValue"] for w in charger.writes] == [16, 48]
-    assert charger.max_current == 48
+    assert [w["attributeValue"] for w in charger.writes] == [16, 32]
+    assert charger.max_current == 32
     assert any("HOLDS" in line for line in lines)
 
 
@@ -228,8 +228,8 @@ async def test_test_pause_end_to_end(session: aiohttp.ClientSession, charger: Fa
         yes=True,
     )
     assert result.verdict is Verdict.PAUSED
-    assert [w["attributeValue"] for w in charger.writes] == [1, 48]
-    assert charger.max_current == 48
+    assert [w["attributeValue"] for w in charger.writes] == [1, 32]
+    assert charger.max_current == 32
     # The fake starts its resume delay at the restore write; the tool starts timing
     # after the read-back, so the measured wait is a little under 0.1 s.
     assert result.resumed is not None and result.resumed[1] >= 0.05  # waited for Charging
@@ -251,7 +251,7 @@ async def test_test_pause_car_that_does_not_resume_exits_4(
         yes=True,
     )
     assert result.verdict is Verdict.PAUSED
-    assert charger.max_current == 48
+    assert charger.max_current == 32
     assert result.resumed is None
     assert tool.resume_exit_code(result.resumed) == 4
 
@@ -278,8 +278,8 @@ async def test_restores_even_when_polling_is_interrupted(
             yes=True,
             sleep=interrupting_sleep,
         )
-    assert charger.max_current == 48
-    assert [w["attributeValue"] for w in charger.writes] == [16, 48]
+    assert charger.max_current == 32
+    assert [w["attributeValue"] for w in charger.writes] == [16, 32]
 
 
 async def test_failed_restore_prints_manual_recovery(
@@ -306,7 +306,7 @@ async def test_failed_restore_prints_manual_recovery(
         )
     text = "\n".join(lines)
     assert "RESTORE FAILED" in text
-    assert "restore --amps 48" in text
+    assert "restore --amps 32" in text
     assert any(line.startswith("Verdict:") for line in lines)
 
 
@@ -330,9 +330,9 @@ async def test_restore_whose_read_back_does_not_match_is_a_failed_restore(
             restore_window=10,  # 3 attempts: waits of 2 + 4 s, then 8 s would pass 10 s
         )
     text = "\n".join(lines)
-    assert "read back as 16 A, not 48 A" in text
+    assert "read back as 16 A, not 32 A" in text
     assert "RESTORE FAILED" in text
-    assert [w["attributeValue"] for w in charger.writes] == [16] + [48] * 3
+    assert [w["attributeValue"] for w in charger.writes] == [16] + [32] * 3
 
 
 async def test_original_limit_is_rounded_not_truncated(
@@ -410,9 +410,11 @@ async def test_discover_is_read_only_and_lists_variables(
     "argv",
     [
         ["--host", "h", "test-limit", "--amps", "5"],
-        ["--host", "h", "test-limit", "--amps", "33"],
+        ["--host", "h", "test-limit", "--amps", "33", "--ceiling", "32"],
+        ["--host", "h", "test-limit", "--amps", "49"],
         ["--host", "h", "test-limit", "--amps", "0"],
         ["--host", "h", "restore", "--amps", "-1"],
+        ["--host", "h", "restore", "--amps", "0"],
         ["--host", "h", "restore", "--amps", "49"],
     ],
 )
@@ -426,7 +428,7 @@ def test_cli_refuses_out_of_range_amps(argv: list[str]) -> None:
     [
         ["--host", "h", "test-limit", "--amps", "6"],
         ["--host", "h", "test-limit", "--amps", "40", "--ceiling", "48"],
-        ["--host", "h", "restore", "--amps", "0"],
+        ["--host", "h", "restore", "--amps", "1"],
     ],
 )
 def test_cli_accepts_in_range_amps(argv: list[str]) -> None:
@@ -484,9 +486,9 @@ async def test_a_signal_after_the_test_write_restores(
     proc.send_signal(signum)
     output = await _finish(proc)
 
-    assert charger.max_current == 48, output
-    assert [w["attributeValue"] for w in charger.writes] == [1, 48]
-    assert "Restored the current limit to 48 A" in output
+    assert charger.max_current == 32, output
+    assert [w["attributeValue"] for w in charger.writes] == [1, 32]
+    assert "Restored the current limit to 32 A" in output
     assert "verdict" in output.lower()
     assert proc.returncode == 128 + signum
 
@@ -504,9 +506,9 @@ async def test_double_ctrl_c_still_restores(charger: FakeCharger, tmp_path: Path
     proc.send_signal(signal.SIGINT)
     output = await _finish(proc)
 
-    assert charger.max_current == 48, output
+    assert charger.max_current == 32, output
     assert "still restoring, please wait" in output.lower()
-    assert "Restored the current limit to 48 A" in output
+    assert "Restored the current limit to 32 A" in output
     assert proc.returncode == 130
 
 
@@ -563,12 +565,12 @@ async def test_dropped_terminal_then_sighup_still_restores_and_logs(
             proc.kill()
             await proc.wait()
 
-    assert charger.max_current == 48
+    assert charger.max_current == 32
     assert proc.returncode == 128 + signal.SIGHUP
     text = _read_log(tmp_path)
     assert "Restore attempt 1 failed" in text
     assert "still trying to restore (attempt 2)" in text
-    assert "Restored the current limit to 48 A" in text
+    assert "Restored the current limit to 32 A" in text
     assert "verdict" in text.lower()
 
 
@@ -598,7 +600,7 @@ async def test_restore_keeps_trying_through_a_long_blip(
     )
 
     assert verdict is not None
-    assert charger.max_current == 48
+    assert charger.max_current == 32
     text = "\n".join(lines)
     assert "still trying to restore (attempt 7)" in text
     assert "RESTORE FAILED" not in text
@@ -656,7 +658,7 @@ async def test_samples_print_the_setting_and_max_current(
     )
     assert any("setting=48 A" in line and "MaxCurrent=32 A" in line for line in lines)  # before
     assert any("setting=16 A" in line and "MaxCurrent=32 A" in line for line in lines)
-    assert charger.real_current_limit == 48  # restored exactly, above the 32 A ceiling
+    assert charger.real_current_limit == 32  # restored, but never above the 32 A ceiling
 
 
 def test_ceiling_guards_the_test_value_only() -> None:
@@ -736,8 +738,8 @@ async def test_floor_end_to_end_finds_where_the_car_stops(
         "STOPPED",
         "STOPPED",
     ]
-    assert [w["attributeValue"] for w in charger.writes] == [10, 8, 6, 5, 4, 48]
-    assert charger.real_current_limit == 48
+    assert [w["attributeValue"] for w in charger.writes] == [10, 8, 6, 5, 4, 32]
+    assert charger.real_current_limit == 32
     assert result.resumed is not None
     text = "\n".join(lines)
     assert "Floor: lowest step that still charged = 6 A" in text
@@ -751,7 +753,7 @@ async def test_floor_rejected_steps_are_recorded_without_a_hold(
     charger.reject_below = 6
     result = await tool.run_floor_test(
         _client(session, charger),
-        [6, 5, 0],
+        [6, 5, 4],
         hold=0.03,
         interval=0.01,
         resume_watch=0.2,
@@ -760,7 +762,7 @@ async def test_floor_rejected_steps_are_recorded_without_a_hold(
     )
     assert [tool.floor_verdict(s) for s in result.steps] == ["CHARGING", "REJECTED", "REJECTED"]
     assert result.steps[1].samples == [] and result.steps[2].samples == []
-    assert charger.real_current_limit == 48
+    assert charger.real_current_limit == 32
 
 
 async def test_floor_car_that_does_not_resume_exits_4(
@@ -779,7 +781,7 @@ async def test_floor_car_that_does_not_resume_exits_4(
         yes=True,
     )
 
-    assert charger.real_current_limit == 48  # the restore itself worked
+    assert charger.real_current_limit == 32  # the restore itself worked
     assert result.resumed is None
     assert "NO — the car did not resume within 0.05s" in "\n".join(lines)
     assert tool.floor_exit_code(result) == 4
@@ -809,7 +811,7 @@ async def test_floor_restores_when_interrupted_mid_hold(
             yes=True,
             sleep=interrupting_sleep,
         )
-    assert charger.real_current_limit == 48
+    assert charger.real_current_limit == 32
     assert "Floor:" in "\n".join(lines)  # the partial table is still printed
 
 
@@ -831,12 +833,12 @@ async def test_floor_declined_changes_nothing(
 
 def test_floor_cli_allows_steps_below_the_j1772_minimum() -> None:
     args = tool.parse_args(["--host", "h", "test-floor"])
-    assert args.steps == [10, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    assert args.steps == [10, 8, 7, 6, 5, 4, 3, 2, 1]  # never 0: the charger rejects it
     assert (args.hold, args.interval, args.resume_watch) == (30, 5, 120)
-    assert tool.parse_args(["--host", "h", "test-floor", "--steps", "6, 3,0"]).steps == [6, 3, 0]
+    assert tool.parse_args(["--host", "h", "test-floor", "--steps", "6, 3,1"]).steps == [6, 3, 1]
 
 
-@pytest.mark.parametrize("steps", ["33", "10,x", "", "-1"])
+@pytest.mark.parametrize("steps", ["49", "10,x", "", "-1", "6,0"])
 def test_floor_cli_refuses_bad_steps(steps: str) -> None:
     with pytest.raises(SystemExit):
         tool.parse_args(["--host", "h", "test-floor", "--steps", steps])
@@ -872,7 +874,7 @@ async def test_floor_cli_end_to_end_exit_code_4_when_the_car_does_not_resume(
     output = await _finish(proc)
 
     assert proc.returncode == 4, output
-    assert charger.real_current_limit == 48
+    assert charger.real_current_limit == 32
     assert "Floor: lowest step that still charged = 8 A" in output
     assert "NO — the car did not resume" in output
 
@@ -911,3 +913,76 @@ async def test_floor_resume_waits_for_charging_not_a_stale_current(
 def test_resume_watch_defaults_to_120_s() -> None:
     assert tool.parse_args(["--host", "h", "test-floor"]).resume_watch == 120
     assert tool.parse_args(["--host", "h", "test-pause"]).resume_watch == 120
+
+
+# --- review: HOLDS needs Charging, ceiling from the charger -------------------------- #
+
+
+@pytest.mark.parametrize("status", ["SuspendedEV", "SuspendedEVSE"])
+def test_limit_with_the_car_stopped_is_inconclusive_not_holds(status: str) -> None:
+    samples = [sample(12.0, 12), sample(0.0, 12, status=status)]
+    verdict, reason = tool.judge(12, BASELINE, samples)
+    assert verdict is Verdict.INCONCLUSIVE
+    assert f"the car stopped drawing: {status}" in reason
+
+
+async def test_restore_never_goes_above_the_reported_ceiling(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    lines: list[str] = []  # the live charger: setting 48, DIP switch 32
+    await tool.run_override_test(
+        _client(session, charger), 16, watch=0.02, interval=0.01, out=lines.append, yes=True
+    )
+    assert [w["attributeValue"] for w in charger.writes] == [16, 32]
+    assert any("48 A" in line and "32 A ceiling" in line for line in lines)
+
+
+async def test_restore_without_a_reported_ceiling_puts_back_the_original(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.has_max_hard_current = False
+    await tool.run_override_test(
+        _client(session, charger), 16, watch=0.02, interval=0.01, out=lambda _: None, yes=True
+    )
+    assert [w["attributeValue"] for w in charger.writes] == [16, 48]
+
+
+async def test_ceiling_defaults_to_the_chargers_reported_one(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.max_hard_current = 16
+    lines: list[str] = []
+    verdict = await tool.run_override_test(
+        _client(session, charger), 20, watch=0.02, interval=0.01, out=lines.append, yes=True
+    )
+    assert verdict is None
+    assert charger.writes == []
+    assert any("16 A" in line and "ceiling" in line for line in lines)
+
+
+async def test_ceiling_falls_back_to_32_when_not_reported(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.has_max_hard_current = False
+    verdict = await tool.run_override_test(
+        _client(session, charger), 33, watch=0.02, interval=0.01, out=lambda _: None, yes=True
+    )
+    assert verdict is None
+    assert charger.writes == []
+
+
+async def test_floor_steps_above_the_chargers_ceiling_are_refused(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.max_hard_current = 16
+    result = await tool.run_floor_test(
+        _client(session, charger),
+        [20, 6],
+        hold=0.02,
+        interval=0.01,
+        resume_watch=0.1,
+        out=lambda _: None,
+        yes=True,
+    )
+    assert result is None
+    assert charger.writes == []

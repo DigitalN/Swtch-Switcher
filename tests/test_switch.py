@@ -106,7 +106,7 @@ async def test_resume_current_survives_a_restart_while_paused(
     entry = await setup_entry(hass)
     await pause(hass)
 
-    # Home Assistant restarts while the charger is paused (it reports 0 A).
+    # Home Assistant restarts while the charger is paused (it reports 1 A).
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert hass.states.get(PAUSE).state == STATE_ON

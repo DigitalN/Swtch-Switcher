@@ -14,24 +14,28 @@ Commands:
                few plausible OCPP variables, to reveal what is still unknown.
                Paste its output back to the developers.
   test-limit   Sets the current limit (the connector's RealCurrentLimit) to
-               --amps N (6..--ceiling), watches the car's draw and the
+               --amps N (6..ceiling; the ceiling is the charger's MaxHardCurrent
+               unless --ceiling is given), watches the car's draw and the
                setting's read-back (MaxCurrent is printed too, for the record:
                on v1.3.57.1 it mirrors the DIP switch), ALWAYS restores the
-               original setting exactly (e.g. 48 A, even above the ceiling)
-               and checks it read back, and prints a verdict: HOLDS, NOT
-               APPLIED, REVERTED, NO EFFECT, SESSION ENDED or INCONCLUSIVE.
-  test-pause   The same with PAUSE_CURRENT (1 A; the charger rejects 0): does
-               the charger suspend (SuspendedEVSE, contactors open) with the car
-               still plugged in? Verdict PAUSED, NOT PAUSED, NOT APPLIED,
-               REVERTED or SESSION ENDED. After the restore it watches
-               --resume-watch s for the car to charge again (exit code 4 if not).
-  test-floor   Steps the limit down through --steps (default 10,8,7,6,5,4,3,2,1,0;
-               values under 6 A on purpose), holding each --hold s, to find the
-               lowest setting at which the car still charges; a step the
-               charger rejects is recorded and skipped. Then restores the
-               original exactly (same guarantees as test-limit) and watches
-               --resume-watch s for the car to draw again. Prints a table and
-               "Floor: ...". Exit code 4 if the car did not resume.
+               original setting (never above the charger's ceiling: an original
+               48 A on a 32 A charger is restored as 32 A) and checks it read
+               back, and prints a verdict: HOLDS (only while the car is still
+               Charging), NOT APPLIED, REVERTED, NO EFFECT, SESSION ENDED or
+               INCONCLUSIVE.
+  test-pause   The same with PAUSE_CURRENT (1 A; the charger rejects 0, so 0 is
+               never written): does the charger suspend (SuspendedEVSE,
+               contactors open) with the car still plugged in? Verdict PAUSED,
+               NOT PAUSED, NOT APPLIED, REVERTED or SESSION ENDED. After the
+               restore it watches --resume-watch s for the car to charge again
+               (exit code 4 if not).
+  test-floor   Steps the limit down through --steps (default 10,8,7,6,5,4,3,2,1;
+               values under 6 A on purpose, never 0), holding each --hold s, to
+               find the lowest setting at which the car still charges; a step
+               the charger rejects is recorded and skipped. Then restores as
+               test-limit does and watches --resume-watch s for the car to
+               charge again. Prints a table and "Floor: ...". Exit code 4 if the
+               car did not resume.
   restore      Sets the current limit to --amps N. For manual recovery only.
 
 Once the test value has been sent, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT all
@@ -100,10 +104,11 @@ def load_api() -> types.ModuleType:
 
 
 _const = _load("const")
-MIN_CURRENT: int = _const.MIN_CURRENT  # J1772 minimum; 0 is only used by test-pause
+MIN_CURRENT: int = _const.MIN_CURRENT  # J1772 minimum; under it the charger suspends
 DEFAULT_CURRENT_CEILING: int = _const.DEFAULT_CURRENT_CEILING
 HIGHEST_CURRENT_CEILING: int = _const.HIGHEST_CURRENT_CEILING
 # The setting that pauses: under MIN_CURRENT the charger suspends (proven live).
+# It is also the lowest value ever written: the charger rejects 0.
 PAUSE_CURRENT: int = _const.PAUSE_CURRENT
 DRAWING_THRESHOLD = 1.0  # A: below this the car is not charging
 DROP_TOLERANCE = 0.5  # A: draw <= target + this counts as "dropped to the target"
@@ -267,7 +272,20 @@ def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Ver
     """
     if target < MIN_CURRENT:
         return _judge_pause(target, baseline, samples)
-    return _judge_limit(target, baseline, samples)
+    verdict, reason = _judge_limit(target, baseline, samples)
+    end = samples[-1] if samples else None
+    if (
+        verdict is Verdict.HOLDS
+        and end is not None
+        and end.connector_status is not None
+        and not _charging(end)
+    ):
+        # The draw reads 0 because the car stopped, not because the limit held.
+        return Verdict.INCONCLUSIVE, (
+            f"the car stopped drawing: {end.connector_status} (a draw of 0 A says nothing "
+            "about the limit)"
+        )
+    return verdict, reason
 
 
 def _judge_pause(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
@@ -327,7 +345,7 @@ def _judge_applied(
 ) -> tuple[Verdict, str]:
     """judge() once the read-back has shown the target; known starts at that read-back."""
     assert baseline.current is not None
-    what = "pause (0 A)" if target == 0 else f"limit of {target} A"
+    what = f"pause ({target} A)" if target < MIN_CURRENT else f"limit of {target} A"
     if len(known) >= 2 and known[-1].limit != target and known[-2].limit != target:
         moved = next(s for s in known if s.limit != target)
         return Verdict.REVERTED, (
@@ -424,6 +442,7 @@ async def _restore(
     sleep: Sleep,
     host: str,
     window: float = RESTORE_WINDOW,
+    note: str = "",
 ) -> None:
     """Write the original limit back and check it reads back; banner on any failure.
 
@@ -443,7 +462,8 @@ async def _restore(
                 problem = f"{type(err).__name__}: {err}"
             else:
                 if read_back == amps:
-                    out(f"Restored the current limit to {amps} A (read back: {amps} A).")
+                    why = f"; {note}" if note else ""
+                    out(f"Restored the current limit to {amps} A (read back: {amps} A){why}.")
                     return
                 problem = f"the limit read back as {_fmt(read_back, 'A')}, not {amps} A"
             spent = max(waited, time.monotonic() - started)
@@ -522,6 +542,56 @@ class _SignalGuard:
                 signal.signal(sig, previous)
 
 
+@dataclass
+class _Plan:
+    """What a test will change and put back."""
+
+    original: CurrentLimit
+    restore_amps: int  # the original setting, but never above the reported ceiling
+    restore_note: str  # why restore_amps differs from the original, if it does
+
+
+async def _prepare(
+    client: ChargerApi, out: Out, targets: Sequence[int], ceiling: int | None
+) -> _Plan | None:
+    """Read the original limit and check the targets against the ceiling.
+
+    The ceiling is --ceiling if given, else the charger's MaxHardCurrent, else
+    DEFAULT_CURRENT_CEILING. Returns None (nothing changed) if a test cannot run.
+    """
+    original = await client.async_get_current_limit()
+    if original.amps is None:
+        out("Cannot read the current limit; refusing to change anything.")
+        return None
+    if not original.writable:
+        out(f"The charger reports {original.variable_name} as ReadOnly; nothing to test.")
+        return None
+    reported = original.hardware_ceiling
+    if ceiling is not None:
+        limit, source = ceiling, "--ceiling"
+    elif reported is not None:
+        limit, source = round(reported), "the charger's MaxHardCurrent"
+    else:
+        limit, source = DEFAULT_CURRENT_CEILING, "the default; the charger reports none"
+    too_high = [amps for amps in targets if amps > limit]
+    if too_high:
+        out(
+            f"Refusing {', '.join(map(str, too_high))} A: above the {limit} A ceiling "
+            f"({source}). Nothing changed."
+        )
+        return None
+    original_amps = round(original.amps)
+    restore_amps, note = original_amps, ""
+    if reported is not None and original_amps > round(reported):
+        restore_amps = round(reported)
+        note = (
+            f"the original {original_amps} A is above the charger's {restore_amps} A ceiling "
+            "(MaxHardCurrent), so the restore sets the ceiling, the most that takes effect"
+        )
+        out(f"Note: {note}.")
+    return _Plan(original, restore_amps, note)
+
+
 async def run_override_test(
     client: ChargerApi,
     target: int,
@@ -534,22 +604,19 @@ async def run_override_test(
     sleep: Sleep = asyncio.sleep,
     host: str = "<charger-ip>",
     restore_window: float = RESTORE_WINDOW,
+    ceiling: int | None = None,
 ) -> Verdict | None:
-    """Set the limit to target (0 = pause), watch, restore, and judge.
+    """Set the limit to target (under MIN_CURRENT = pause), watch, restore, and judge.
 
     Returns the verdict, or None if the owner declined. Once the test value is
     sent, always restores the original limit; raises RestoreFailed if that
     fails, and Interrupted (after restoring) if a signal stopped the test.
     """
     out = _never_raise(out)
-    original = await client.async_get_current_limit()
-    if original.amps is None:
-        out("Cannot read the current limit; refusing to change anything.")
+    plan = await _prepare(client, out, [target], ceiling)
+    if plan is None:
         return None
-    if not original.writable:
-        out(f"The charger reports {original.variable_name} as ReadOnly; nothing to test.")
-        return None
-    original_amps = round(original.amps)
+    original, original_amps = plan.original, plan.restore_amps
     status = await client.async_get_status()
     baseline = Sample(
         0.0,
@@ -563,7 +630,11 @@ async def run_override_test(
     out(f"Before: {_line(baseline)}")
 
     name = original.variable_name
-    action = "PAUSE charging (0 A)" if target == 0 else f"set the current limit to {target} A"
+    action = (
+        f"PAUSE charging ({target} A)"
+        if target < MIN_CURRENT
+        else f"set the current limit to {target} A"
+    )
     prompt = (
         f"This will {action} ({name}) on the charger at {host} for {watch:g} s, then "
         f"restore {name} to {original_amps} A. Type 'yes' to continue: "
@@ -606,6 +677,7 @@ async def run_override_test(
         restore_window=restore_window,
         work=work,
         report=report,
+        restore_note=plan.restore_note,
     )
     return verdict
 
@@ -620,6 +692,7 @@ async def _change_then_restore(
     restore_window: float,
     work: Callable[[], Awaitable[None]],
     report: Callable[[bool], None],
+    restore_note: str = "",
 ) -> None:
     """Run work() (which changes the limit), then ALWAYS restore the original.
 
@@ -643,7 +716,11 @@ async def _change_then_restore(
             finally:
                 # A task of its own, so a cancellation of this one cannot stop it.
                 restore = asyncio.ensure_future(
-                    _captured(_restore(client, original_amps, out, sleep, host, restore_window))
+                    _captured(
+                        _restore(
+                            client, original_amps, out, sleep, host, restore_window, restore_note
+                        )
+                    )
                 )
                 try:
                     try:
@@ -667,7 +744,7 @@ async def _change_then_restore(
 # test-floor                                                                  #
 # --------------------------------------------------------------------------- #
 
-DEFAULT_FLOOR_STEPS = (10, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+DEFAULT_FLOOR_STEPS = (10, 8, 7, 6, 5, 4, 3, 2, 1)  # never 0: the charger rejects it
 FLOOR_CHARGING_TOLERANCE = 1.5  # A: draw up to step + this still counts as CHARGING
 
 
@@ -794,6 +871,7 @@ async def run_floor_test(
     sleep: Sleep = asyncio.sleep,
     host: str = "<charger-ip>",
     restore_window: float = RESTORE_WINDOW,
+    ceiling: int | None = None,
 ) -> FloorResult | None:
     """Step the limit down through steps, hold each, restore, and watch the car resume.
 
@@ -804,14 +882,10 @@ async def run_floor_test(
     """
     out = _never_raise(out)
     rejected_error: type[Exception] = load_api().ChargerCommandRejected
-    original = await client.async_get_current_limit()
-    if original.amps is None:
-        out("Cannot read the current limit; refusing to change anything.")
+    plan = await _prepare(client, out, steps, ceiling)
+    if plan is None:
         return None
-    if not original.writable:
-        out(f"The charger reports {original.variable_name} as ReadOnly; nothing to test.")
-        return None
-    original_amps = round(original.amps)
+    original, original_amps = plan.original, plan.restore_amps
     name = original.variable_name
     status = await client.async_get_status()
     baseline = Sample(
@@ -878,6 +952,7 @@ async def run_floor_test(
         restore_window=restore_window,
         work=work,
         report=report,
+        restore_note=plan.restore_note,
     )
     resumed = await _watch_resume(client, resume_watch, interval, out, sleep)
     _report_resume(out, resumed, resume_watch)
@@ -1016,8 +1091,10 @@ def _steps(text: str) -> list[int]:
         steps = [int(part) for part in text.split(",")]
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a comma-separated list of amps: {text!r}") from None
-    if not steps or any(amps < 0 for amps in steps):
-        raise argparse.ArgumentTypeError("steps must be whole amps, 0 or more")
+    if not steps or any(amps < PAUSE_CURRENT for amps in steps):
+        raise argparse.ArgumentTypeError(
+            f"steps must be whole amps, {PAUSE_CURRENT} or more (the charger rejects 0)"
+        )
     return steps
 
 
@@ -1053,8 +1130,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     test_limit.add_argument(
         "--ceiling",
         type=int,
-        default=DEFAULT_CURRENT_CEILING,
-        help=f"highest --amps allowed (default {DEFAULT_CURRENT_CEILING})",
+        default=None,
+        help="highest --amps allowed (default: the charger's MaxHardCurrent, "
+        f"else {DEFAULT_CURRENT_CEILING})",
     )
     watch_options(test_limit)
 
@@ -1076,7 +1154,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--steps",
         type=_steps,
         default=list(DEFAULT_FLOOR_STEPS),
-        help="comma-separated amps, 0..--ceiling (default: "
+        help=f"comma-separated amps, {PAUSE_CURRENT}..ceiling (default: "
         + ",".join(map(str, DEFAULT_FLOOR_STEPS))
         + ")",
     )
@@ -1091,24 +1169,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     test_floor.add_argument(
         "--ceiling",
         type=int,
-        default=DEFAULT_CURRENT_CEILING,
-        help=f"highest step allowed (default {DEFAULT_CURRENT_CEILING})",
+        default=None,
+        help="highest step allowed (default: the charger's MaxHardCurrent, "
+        f"else {DEFAULT_CURRENT_CEILING})",
     )
     test_floor.add_argument("--yes", action="store_true", help="skip the typed confirmation")
 
     restore = commands.add_parser("restore", help="set the limit by hand (manual recovery)")
-    restore.add_argument("--amps", type=int, required=True, help=f"0..{HIGHEST_CURRENT_CEILING}")
+    restore.add_argument(
+        "--amps", type=int, required=True, help=f"{PAUSE_CURRENT}..{HIGHEST_CURRENT_CEILING}"
+    )
 
     args = parser.parse_args(argv)
+    # Without --ceiling, the charger's own ceiling is checked once it is read.
+    highest = HIGHEST_CURRENT_CEILING if getattr(args, "ceiling", None) is None else args.ceiling
     if args.command == "test-floor":
-        if any(not 0 <= amps <= args.ceiling for amps in args.steps):
-            parser.error(f"--steps must each be between 0 and --ceiling ({args.ceiling})")
+        if any(not PAUSE_CURRENT <= amps <= highest for amps in args.steps):
+            parser.error(f"--steps must each be between {PAUSE_CURRENT} and {highest}")
         if args.hold <= 0 or args.interval <= 0 or args.resume_watch < 0:
             parser.error("--hold and --interval must be positive, --resume-watch not negative")
-    if args.command == "test-limit" and not MIN_CURRENT <= args.amps <= args.ceiling:
-        parser.error(f"--amps must be between {MIN_CURRENT} and --ceiling ({args.ceiling})")
-    if args.command == "restore" and not 0 <= args.amps <= HIGHEST_CURRENT_CEILING:
-        parser.error(f"--amps must be between 0 and {HIGHEST_CURRENT_CEILING}")
+    if args.command == "test-limit" and not MIN_CURRENT <= args.amps <= highest:
+        parser.error(f"--amps must be between {MIN_CURRENT} and {highest}")
+    if args.command == "restore" and not PAUSE_CURRENT <= args.amps <= HIGHEST_CURRENT_CEILING:
+        parser.error(f"--amps must be between {PAUSE_CURRENT} and {HIGHEST_CURRENT_CEILING}")
     if args.command in ("test-limit", "test-pause") and (args.watch <= 0 or args.interval <= 0):
         parser.error("--watch and --interval must be positive")
     return args
@@ -1146,6 +1229,7 @@ async def _run(args: argparse.Namespace, out: Out) -> int:
                     out=out,
                     yes=args.yes,
                     host=args.host,
+                    ceiling=args.ceiling,
                 )
                 return 1 if result is None else floor_exit_code(result)
             if args.command == "test-pause":
@@ -1167,6 +1251,7 @@ async def _run(args: argparse.Namespace, out: Out) -> int:
                 out=out,
                 yes=args.yes,
                 host=args.host,
+                ceiling=args.ceiling,
             )
             return 0 if verdict is not None else 1
         except RestoreFailed:

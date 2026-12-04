@@ -11,6 +11,7 @@ import aiohttp
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 
+from custom_components.swtch_switcher import crypto
 from custom_components.swtch_switcher.api import (
     ChargerAuthError,
     ChargerClient,
@@ -115,7 +116,7 @@ async def test_status_parsing_is_tolerant(client: ChargerClient, charger: FakeCh
         availability=None,
         occupied=False,
         current=0.0,  # not charging: the reported current is not trusted
-        voltage=240.0,
+        voltage=None,  # not charging: frozen, so unknown
         meter_wh=None,
     )
     assert status.power_w == 0.0
@@ -221,7 +222,7 @@ async def test_firmware_without_real_current_limit_falls_back_to_max_current(
 
     assert charger.writes[-1]["variable"] == {"name": "MaxCurrent"}
     assert charger.legacy_max_current == 10
-    charger.violations.clear()  # the fake's allowlist is the live firmware's
+    # (No violation: without RealCurrentLimit, MaxCurrent is the permitted write.)
 
 
 async def test_no_limit_variable_at_all_is_a_protocol_error(
@@ -354,11 +355,11 @@ async def test_one_amp_pauses_and_the_stale_current_reads_zero(
     assert raw["csInfo"]["evses"][0]["connectors"][0]["current"] == "31.52"  # frozen, as live
 
 
-async def test_zero_is_rejected_as_on_the_live_charger(
-    client: ChargerClient, charger: FakeCharger
-) -> None:
-    with pytest.raises(ChargerCommandRejected):
+async def test_zero_is_never_written(client: ChargerClient, charger: FakeCharger) -> None:
+    # The live charger rejects 0; pause is PAUSE_CURRENT (1 A).
+    with pytest.raises(ValueError, match=r"at least 1 A \(PAUSE_CURRENT\)"):
         await client.async_set_current_limit(0)
+    assert charger.requests == []
 
 
 async def test_resuming_reads_suspended_ev_until_the_car_ramps_up(
@@ -383,11 +384,11 @@ async def test_negative_amps_is_a_value_error_before_any_request(
     assert charger.requests == []
 
 
-@pytest.mark.parametrize("amps", [49, 0])
+@pytest.mark.parametrize("amps", [49, 5])
 async def test_rejected_write_raises_command_rejected(
     client: ChargerClient, charger: FakeCharger, amps: int
 ) -> None:
-    charger.accept_zero = False
+    charger.reject_below = 6
     with pytest.raises(ChargerCommandRejected, match=r"RealCurrentLimit = .* Rejected"):
         await client.async_set_current_limit(amps)
     assert charger.real_current_limit == 48
@@ -717,14 +718,26 @@ async def test_limit_is_matched_case_insensitively_and_written_as_listed(
     assert charger.real_current_limit == 10
 
 
-async def test_the_fake_flags_a_write_to_max_current(
+async def test_the_fake_flags_a_max_current_write_when_real_current_limit_exists(
     session: aiohttp.ClientSession, socket_enabled: None
 ) -> None:
     async with FakeCharger() as charger:
-        charger.has_real_current_limit = False
-        charger.max_current_mutability = "ReadWrite"
         client = ChargerClient(session, charger.host, timeout=5)
-        await client.async_set_current_limit(10)
+        await client.async_get_status()  # log in
+        item = {
+            "attributeValue": 10,
+            "variable": {"name": "MaxCurrent"},
+            "component": {"name": "ConnectorCtrlr", "evse": {"id": 1, "connectorId": 1}},
+        }
+        body = crypto.encrypt_body(
+            {"setVariableData": [item]}, charger.keys.public_key_blob, charger.iv
+        )
+        async with session.post(
+            f"http://{charger.host}/api/ocpp/SetVariables",
+            json=body,
+            headers={"Authorization": f"Bearer {charger.token}"},
+        ):
+            pass
         assert len(charger.violations) == 1
         assert "MaxCurrent" in charger.violations[0]
 
@@ -941,8 +954,10 @@ async def test_current_is_trusted_only_while_charging(
     }
     status = await client.async_get_status()
     assert status.current == expected
-    assert status.voltage == 239.53
-    assert status.power_w == pytest.approx(expected * 239.53)
+    # The voltage freezes too: unknown (None) while not charging.
+    charging = cp_status.lower() == "charging"
+    assert status.voltage == (239.53 if charging else None)
+    assert status.power_w == pytest.approx(expected * 239.53 if charging else 0.0)
 
 
 async def test_unparsable_current_while_charging_is_none(

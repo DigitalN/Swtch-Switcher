@@ -24,6 +24,7 @@ from .const import (
     CURRENT_LIMIT_COMPONENT,
     DEFAULT_TIMEOUT,
     EVSE_ID,
+    PAUSE_CURRENT,
 )
 from .models import ChargerStatus, CurrentLimit, LoginSettings, NetworkStatus
 
@@ -206,12 +207,15 @@ class ChargerClient:
         Writes RealCurrentLimit (or MaxCurrent on firmware without it), under the
         name the charger lists.
 
-        amps must be >= 0 (0 pauses); the caller enforces the upper bound and
-        the J1772 minimum. Raises ValueError for a negative value,
-        ChargerCommandRejected if the charger does not accept it.
+        amps must be >= PAUSE_CURRENT (1 A): a value under MIN_CURRENT pauses
+        (the charger suspends), and the charger rejects 0, so 0 is never sent.
+        The caller enforces the upper bound. Raises ValueError for a value under
+        PAUSE_CURRENT, ChargerCommandRejected if the charger does not accept it.
         """
-        if amps < 0:
-            raise ValueError(f"current limit must be >= 0 A, got {amps}")
+        if amps < PAUSE_CURRENT:
+            raise ValueError(
+                f"current limit must be at least {PAUSE_CURRENT} A (PAUSE_CURRENT), got {amps}"
+            )
         limit = self._limit
         if limit is None or not limit.writable:
             limit = await self.async_get_current_limit()
@@ -615,11 +619,14 @@ def _parse_status(cs_info: dict[str, Any]) -> ChargerStatus:
     meter = _float(connector.get("Meter"))
     connector_status = _str(connector.get("cpStatus"))
     current = _float(connector.get("current"))
+    voltage = _float(connector.get("voltage"))
     if connector_status is not None and connector_status.lower() != "charging":
         # Live (v1.3.57.1): while not charging (e.g. SuspendedEVSE, contactors open)
-        # the charger keeps reporting the last current it measured. Only a
-        # charging connector's current is real.
+        # the charger keeps reporting the last current and voltage it measured.
+        # Only a charging connector's readings are real: no current flows, and
+        # the voltage is unknown.
         current = 0.0
+        voltage = None
     return ChargerStatus(
         serial_number=_str(station.get("serialNumber")) or _str(cs_info.get("id")),
         model=_str(station.get("model")),
@@ -629,7 +636,7 @@ def _parse_status(cs_info: dict[str, Any]) -> ChargerStatus:
         availability=_str(connector.get("availablity")),
         occupied=_bool(cs_info.get("isOccupied")),
         current=current,
-        voltage=_float(connector.get("voltage")),
+        voltage=voltage,
         # Meter is in 0.1 Wh; 0 (or less) is a known firmware glitch, not a reset.
         meter_wh=meter / 10 if meter is not None and meter > 0 else None,
     )

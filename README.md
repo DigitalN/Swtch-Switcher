@@ -93,8 +93,10 @@ Open the new device. Within a poll or two (every 30 s by default):
   back in by itself.
 - If the charger's address changes, use **Reconfigure** on the integration
   rather than deleting it.
-- Pause and the current limit never touch the charger's link to Swtch:
-  sessions and rewards keep counting.
+- Pause and the current limit never touch the charger's link to Swtch: the
+  integration only ever writes the connector's current limit, and the charger
+  stayed online to Swtch throughout the live tests. Swtch can see that setting,
+  though, so watch your Swtch app the first few times you use it.
 
 ## The prototype tool (optional)
 
@@ -134,22 +136,24 @@ the car resumes:
 .venv/bin/python tools/prototype_override.py --host <charger-ip> test-pause
 ```
 
-Find the lowest current that still charges (steps down from 10 A to 0 A, then
-restores and checks the car resumes):
+Find the lowest current that still charges (steps down from 10 A to 1 A, then
+restores and checks the car resumes; it prints a table, one row per step):
 
 ```bash
 .venv/bin/python tools/prototype_override.py --host <charger-ip> test-floor
 ```
 
-Each test ends with a verdict: **HOLDS** means local control works under Swtch;
+`test-limit` ends with a verdict: **HOLDS** means local control works under Swtch;
 **REVERTED** means the limit took, then Swtch stamped its own value back, which reopens
 [ADR 0002](docs/adr/0002-control-through-the-local-api.md); **NOT APPLIED**
 means the charger never took the value (or clamped it), which points at the
 firmware rather than Swtch. `test-pause` reports **PAUSED** or **NOT PAUSED**;
 NO EFFECT, INCONCLUSIVE and SESSION ENDED explain themselves. If putting the
 original limit back ever fails, the tool says so loudly; `restore --amps N` sets the limit by
-hand. Please share the output of `discover` too: it lists the connector's
-settings, which is where a stop call would be found.
+hand. The original limit is restored, but never above the DIP-switch ceiling the
+charger reports. `discover` prints the charger's raw replies (passwords
+redacted) and its connector settings; please share it if something doesn't
+work.
 
 ## Develop
 
