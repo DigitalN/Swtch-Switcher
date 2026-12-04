@@ -1,0 +1,67 @@
+"""Plain data the charger client returns. No Home Assistant imports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class LoginSettings:
+    """What the charger's web UI JavaScript gives us to log in with.
+
+    Read at run time from the charger (see webui.py); re-read when a login is
+    rejected, because a firmware update can change any of these.
+    """
+
+    public_key: str  # base64 OpenSSH "ssh-ed25519" blob, starts AAAAC3NzaC1lZDI1NTE5
+    iv: bytes  # exactly 16 bytes, the AES-CBC IV
+    username: str | None
+    password: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChargerStatus:
+    """One reading of GET /api/GetChargingStationInfo (data.csInfo).
+
+    Every field is None when the charger omits it or sends something that
+    does not parse; a missing field is never an error.
+    """
+
+    serial_number: str | None  # chargingStation.serialNumber (falls back to csInfo.id)
+    model: str | None  # chargingStation.model
+    firmware_version: str | None  # chargingStation.firmwareVersion
+    charging_mode: str | None  # csInfo.chargingMode: "ocpp" | "free" | "card"
+    connector_status: str | None  # evses[0].connectors[0].cpStatus, e.g. "Charging"
+    availability: str | None  # evses[0].connectors[0].availablity (firmware spelling)
+    occupied: bool | None  # csInfo.isOccupied (car plugged in)
+    current: float | None  # A, connectors[0].current
+    voltage: float | None  # V, connectors[0].voltage
+    meter_wh: float | None  # lifetime energy, Wh = Meter / 10; None if Meter <= 0 or unparsable
+
+    @property
+    def power_w(self) -> float | None:
+        """Power in W (single phase: volts x amps), or None if either is unknown."""
+        if self.current is None or self.voltage is None:
+            return None
+        return self.current * self.voltage
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkStatus:
+    """One reading of GET /api/GetNetworkInfo (data.info.profile)."""
+
+    ocpp_url: str | None  # profile.ocppCsmsUrl, e.g. wss://entry.swtchenergy.com
+    ocpp_version: str | None  # profile.ocppVersion, e.g. OCPP16
+    security_profile: int | None  # profile.securityProfile
+    ocpp_online: bool | None  # profile.isOcppOnline: the charger's link to the Swtch network
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentLimit:
+    """The connector's MaxCurrent variable, from POST /api/ListComponents."""
+
+    amps: float | None  # the limit in A; 0 means paused; None if absent/unparsable
+    attribute_type: str | None  # the variable's attrType, echoed back when setting it
+    writable: bool  # False when the variable's mutability is "ReadOnly"
+    # The name as the charger lists it (matched case-insensitively); written back as is.
+    variable_name: str = "MaxCurrent"
