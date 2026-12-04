@@ -47,12 +47,10 @@
       "init": {
         "title": "Charger options",
         "data": {
-          "scan_interval": "Polling interval (seconds)",
-          "current_ceiling": "Hardware ceiling (A)"
+          "scan_interval": "Polling interval (seconds)"
         },
         "data_description": {
-          "scan_interval": "How often Home Assistant reads the charger.",
-          "current_ceiling": "The DIP-switch setting inside the charger. The current limit can never be set above it."
+          "scan_interval": "How often Home Assistant reads the charger."
         }
       }
     }

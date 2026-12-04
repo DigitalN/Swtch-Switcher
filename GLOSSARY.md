@@ -41,15 +41,23 @@ counted per session.
 The maximum current (amps) the charger offers the car. Setting it lower than the
 circuit's rating is how charging speed is throttled. It cannot exceed the
 charger's **DIP-switch hardware ceiling** (currently 32 A) — a physical setting
-inside the case, out of scope to change.
+inside the case, out of scope to change — and below 6 A the charger stops
+charging (see Pause). The firmware stores it as the connector's
+`RealCurrentLimit`, which can hold a value above the ceiling (48 A from the
+factory); the limit in force is then the ceiling. In code, "current limit"
+means the value the owner sets, never more than the ceiling.
 
-_Avoid:_ "amperage" in UI (use "current" or "amps").
+_Avoid:_ "amperage" in UI (use "current" or "amps"); "setting" or "max
+current" for the current limit (`MaxCurrent` is a different, read-only firmware
+variable that mirrors the ceiling).
 
 ## Pause
 
-Holding the charger at zero current with the **session still open**: the car
-stays plugged in, nothing new is reported to Swtch, and charging can resume into
-the same session.
+Holding the charger off with the **session still open**: the car stays plugged
+in, no energy flows, and charging can resume into the same session. Done by
+setting the current limit below the 6 A charging floor (1 A), which makes the
+charger suspend the session itself (`SuspendedEVSE`); raising the limit again
+resumes it.
 
 ## Stop
 
@@ -69,5 +77,5 @@ The HTTP API the charger exposes on the home network (`/api/*`), separate from
 its connection to the Swtch network and authenticated with the firmware's
 built-in account. It reads status and accepts control commands (current limit,
 charging mode). Swtch hides the web UI behind a `uiHide` flag but leaves this API
-live. One assumption is still unproven: that a command sent here overrides Swtch
-while the charger is in OCPP mode.
+live. A current-limit command sent here overrides Swtch while the charger is in
+OCPP mode — proven on the owner's charger on 2026-12-04.

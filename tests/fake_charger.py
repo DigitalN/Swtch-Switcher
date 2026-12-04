@@ -91,7 +91,7 @@ class ChargerKeys:
 # --------------------------------------------------------------------------- #
 
 # The only API requests the integration and the prototype may make. Anything
-# else (and any SetVariables item that is not the connector's MaxCurrent) is
+# else (and any SetVariables item that is not the connector's RealCurrentLimit) is
 # recorded in FakeCharger.violations. GETs outside /api/ are the web UI and its
 # assets, also allowed.
 ALLOWED_API_REQUESTS = frozenset(
@@ -141,11 +141,29 @@ class FakeCharger:
     comments in __init__ for the full list; the common ones:
 
     - state: connector_status, availability, plugged_in, current (what the car
-      would draw; the reported current is capped at max_current), voltage,
-      meter (raw, in 0.1 Wh), max_current, ceiling, accept_zero,
-      max_current_mutability ("ReadOnly" makes it unwritable),
-      has_max_current (False removes it), max_current_name (the spelling
-      listed), ignore_writes (answer Accepted but keep the old value),
+      would draw; the reported current is capped at min(RealCurrentLimit,
+      MaxHardCurrent), as verified live),
+      voltage, meter (raw, in 0.1 Wh).
+    - current limit, modelled on the live charger (firmware v1.3.57.1, DIP
+      switch at 32 A): real_current_limit (RealCurrentLimit, the settable soft
+      limit, default 48), max_hard_current (MaxHardCurrent, the DIP switch, 32),
+      max_soft_current (48), and MaxCurrent, read-only, which mirrors
+      MaxHardCurrent (live: it does not follow the setting). Knobs: limit_mutability
+      ("ReadOnly" makes RealCurrentLimit unwritable), limit_attr_type,
+      limit_name (the spelling listed), has_max_hard_current (False: not
+      listed), has_real_current_limit (False: older
+      firmware where MaxCurrent itself is the limit, worth legacy_max_current,
+      writable per max_current_mutability), has_max_current, ceiling (highest
+      value accepted, 48), accept_zero. max_current is an alias of whichever
+      variable is the settable limit, kept for older tests.
+    - suspend and resume, as on the live charger: a limit in force below
+      suspend_below (6) opens the contactors: cpStatus "SuspendedEVSE" and the
+      reported current FROZEN at its last charging value (the live firmware
+      keeps reporting it). Raising the limit to suspend_below or more gives
+      "SuspendedEV" (still stale) for resume_delay seconds, then "Charging".
+      no_resume: the car never resumes. A write of 0 is Rejected (accept_zero
+      False, as live); reject_below rejects any limit below it.
+    - other: ignore_writes (answer Accepted but keep the old value),
       key_format (how the web UI writes the key: "blob", "ssh", "hex", "none"),
       asset_chunk_delay / asset_stall (stream JS assets slowly / stall mid-way),
       fail_next_writes (answer the next N SetVariables with code 500 "busy"),
@@ -161,8 +179,9 @@ class FakeCharger:
       (GETs of "/"), asset_fetches, unauthorized_count (401s served), writes
       (setVariableData items received, decrypted), requests (every
       "METHOD /path"), violations (requests outside ALLOWED_API_REQUESTS and
-      SetVariables items other than ConnectorCtrlr/MaxCurrent on EVSE 1,
-      connector 1; assert it stays empty).
+      SetVariables items other than ConnectorCtrlr/RealCurrentLimit on EVSE 1,
+      connector 1, or MaxCurrent when has_real_current_limit is False; assert
+      it stays empty).
     """
 
     def __init__(
@@ -198,7 +217,7 @@ class FakeCharger:
         self.connector_status = "Charging"  # cpStatus
         self.availability = "Charging"  # "availablity" in the firmware's spelling
         self.plugged_in = True  # isOccupied
-        self.current = 31.52  # A the car would draw; reported current is capped at max_current
+        self.current = 31.52  # A the car would draw; reported current is capped at the limit
         self.voltage = 234.12
         self.meter = 29826600.0  # lifetime energy in 0.1 Wh
         self.cs_info_override: dict[str, Any] | None = None  # serve this csInfo verbatim
@@ -212,20 +231,34 @@ class FakeCharger:
         }
 
         # --- connector variables (ListComponents / Get/SetVariables) ------ #
-        self.max_current: float = 32
-        self.max_current_attr_type: str | None = "Actual"
-        self.max_current_mutability = "ReadWrite"
+        # As listed by the live charger (firmware v1.3.57.1, DIP switch at 32 A).
+        self.real_current_limit: float = 48  # RealCurrentLimit: the settable soft limit
+        self.has_real_current_limit = True  # False: older firmware, MaxCurrent is the limit
+        self.limit_name = "RealCurrentLimit"  # the spelling ListComponents lists
+        self.limit_mutability = "ReadWrite"
+        self.limit_attr_type: str | None = "Actual"
+        self.max_hard_current: float = 32  # MaxHardCurrent: the DIP switch
+        self.has_max_hard_current = True  # False: the variable is not listed
+        self.max_soft_current: float = 48  # MaxSoftCurrent
         self.has_max_current = True
-        self.max_current_name = "MaxCurrent"  # the spelling ListComponents lists
+        self.max_current_mutability = "ReadOnly"  # MaxCurrent's own mutability
+        self.legacy_max_current: float = 32  # MaxCurrent without RealCurrentLimit
         self.ignore_writes = False  # SetVariables says Accepted but changes nothing
+        # Live behaviour: a limit under suspend_below suspends charging (contactors
+        # open, current frozen); raising it again resumes after resume_delay s.
+        self.suspend_below: float = 6
+        self.resume_delay = 0.0
+        self.no_resume = False
+        self._suspended = False
+        self._resume_at: float | None = None  # time.monotonic() when charging resumes
+        self._frozen_current = 0.0  # the last current reported while charging
+        self.reject_below: float | None = None  # SetVariables rejects a limit below this
         self.fail_next_writes = 0  # answer the next N SetVariables with envelope code 500
-        self.ceiling = 32  # SetVariables rejects MaxCurrent above this
-        self.accept_zero = True  # SetVariables rejects MaxCurrent = 0 when False
-        # Extra raw variables listed after MaxCurrent.
-        self.extra_variables: list[dict[str, Any]] = [
-            {"name": "Enabled", "value": "true", "mutability": "ReadOnly", "attrType": "Actual"},
-        ]
-        # (component, variable) -> value for ocpp/GetVariables beyond MaxCurrent.
+        self.ceiling = 48  # SetVariables rejects a limit above this
+        self.accept_zero = False  # live: the charger rejects a limit of 0
+        # Extra raw variables listed after the live ones.
+        self.extra_variables: list[dict[str, Any]] = []
+        # (component, variable) -> value for ocpp/GetVariables beyond the limits.
         self.ocpp_variables: dict[tuple[str, str], str] = {}
 
         # --- failure injection -------------------------------------------- #
@@ -314,8 +347,57 @@ class FakeCharger:
 
     @property
     def reported_current(self) -> float:
-        """The current the charger reports: the car's draw capped at the limit."""
-        return min(self.current, self.max_current)
+        """The current the charger reports: the car's draw capped at the limit in force."""
+        return min(self.current, self.limit_in_force)
+
+    def car_state(self) -> tuple[str, float]:
+        """(cpStatus, reported current), following the live charger's behaviour."""
+        if self.connector_status != "Charging":
+            return self.connector_status, 0.0
+        if self.limit_in_force < self.suspend_below:
+            self._suspended, self._resume_at = True, None
+            return "SuspendedEVSE", self._frozen_current
+        if self._suspended:
+            if self._resume_at is None:  # the limit was raised without a write
+                self._resume_at = time.monotonic() + self.resume_delay
+            if self.no_resume or time.monotonic() < self._resume_at:
+                return "SuspendedEV", self._frozen_current
+            self._suspended, self._resume_at = False, None
+        self._frozen_current = self.reported_current
+        return "Charging", self._frozen_current
+
+    def _limit_written(self) -> None:
+        """After a limit change: start the resume clock if it lifts a suspension."""
+        if self._suspended and self.limit_in_force >= self.suspend_below:
+            self._resume_at = time.monotonic() + self.resume_delay
+
+    @property
+    def limit_in_force(self) -> float:
+        """What holds the draw: min(RealCurrentLimit, MaxHardCurrent), or the legacy value."""
+        if self.has_real_current_limit:
+            return min(self.max_hard_current, self.real_current_limit)
+        return self.legacy_max_current
+
+    @property
+    def max_current_value(self) -> float:
+        """What MaxCurrent reads: the DIP switch (live), or the legacy limit."""
+        if self.has_real_current_limit:
+            return self.max_hard_current
+        return self.legacy_max_current
+
+    @property
+    def max_current(self) -> float:
+        """The settable limit (RealCurrentLimit, or MaxCurrent on older firmware)."""
+        if self.has_real_current_limit:
+            return self.real_current_limit
+        return self.legacy_max_current
+
+    @max_current.setter
+    def max_current(self, amps: float) -> None:
+        if self.has_real_current_limit:
+            self.real_current_limit = amps
+        else:
+            self.legacy_max_current = amps
 
     # --- plumbing ----------------------------------------------------------- #
 
@@ -497,7 +579,7 @@ class FakeCharger:
         }
         if self.serial_number is not None:
             station["serialNumber"] = self.serial_number
-        charging = self.connector_status == "Charging"
+        status, current = self.car_state()
         return {
             "baseModel": "EVL007-C0288",
             "chargingMode": self.charging_mode,
@@ -511,8 +593,8 @@ class FakeCharger:
                             "id": 1,
                             "name": "Connector1",
                             "availablity": self.availability,
-                            "cpStatus": self.connector_status,
-                            "current": _fmt(self.reported_current if charging else 0.0),
+                            "cpStatus": status,
+                            "current": _fmt(current),
                             "voltage": _fmt(self.voltage),
                             "Meter": _fmt(self.meter),
                         }
@@ -542,19 +624,43 @@ class FakeCharger:
         return web.json_response(_envelope(200, "success", {"info": info}))
 
     def connector_variables(self) -> list[dict[str, Any]]:
-        """The connector's variable list the fake serves."""
-        variables: list[dict[str, Any]] = []
+        """The connector's variable list the fake serves, in the live charger's order."""
+
+        def variable(name: str, value: Any, mutability: str) -> dict[str, Any]:
+            return {"name": name, "value": value, "mutability": mutability, "attrType": "Actual"}
+
+        variables = [variable("ConnectorType", "J1772", "ReadWrite")]
+        if self.has_max_hard_current:
+            variables.append(variable("MaxHardCurrent", f"{self.max_hard_current:g}", "ReadOnly"))
+        variables += [
+            variable("QRCodeURL", "", "ReadWrite"),
+            variable("EVSEID", "", "ReadWrite"),
+        ]
+        if self.has_real_current_limit:
+            limit = variable(self.limit_name, f"{self.real_current_limit:g}", self.limit_mutability)
+            if self.limit_attr_type is None:
+                del limit["attrType"]
+            else:
+                limit["attrType"] = self.limit_attr_type
+            variables.append(limit)
         if self.has_max_current:
-            variable: dict[str, Any] = {
-                "name": self.max_current_name,
-                "value": f"{self.max_current:g}",
-                "mutability": self.max_current_mutability,
-            }
-            if self.max_current_attr_type is not None:
-                variable["attrType"] = self.max_current_attr_type
-            variables.append(variable)
+            variables.append(
+                variable("MaxCurrent", f"{self.max_current_value:g}", self.max_current_mutability)
+            )
+        variables.append(variable("MaxSoftCurrent", f"{self.max_soft_current:g}", "ReadOnly"))
         variables.extend(self.extra_variables)
         return variables
+
+    def _connector_value(self, name: str) -> float | None:
+        """A ConnectorCtrlr variable's value for GetVariables (name case-insensitive)."""
+        values: dict[str, float] = {"maxsoftcurrent": self.max_soft_current}
+        if self.has_max_hard_current:
+            values["maxhardcurrent"] = self.max_hard_current
+        if self.has_real_current_limit:
+            values["realcurrentlimit"] = self.real_current_limit
+        if self.has_max_current:
+            values["maxcurrent"] = self.max_current_value
+        return values.get(name.lower())
 
     async def _list_components(self, request: web.Request) -> web.Response:
         body, failure = await self._authed_body(request)
@@ -577,15 +683,12 @@ class FakeCharger:
                 "component": item.get("component"),
                 "variable": item.get("variable"),
             }
-            if (
-                component == "ConnectorCtrlr"
-                and str(variable).lower() == "maxcurrent"
-                and self.has_max_current
-            ):
+            value = self._connector_value(str(variable)) if component == "ConnectorCtrlr" else None
+            if value is not None:
                 result |= {
-                    "attributeValue": f"{self.max_current:g}",
+                    "attributeValue": f"{value:g}",
                     "attributeStatus": "Accepted",
-                    "attributeType": self.max_current_attr_type,
+                    "attributeType": "Actual",
                 }
             elif (component, variable) in self.ocpp_variables:
                 result |= {
@@ -601,13 +704,16 @@ class FakeCharger:
 
     def set_status_for(self, item: dict[str, Any]) -> str:
         """The attributeStatus SetVariables answers for one item (override to customise)."""
-        if str(item.get("variable", {}).get("name")).lower() != "maxcurrent" or not (
-            self.has_max_current
-        ):
-            return "UnknownVariable"
+        name = str(item.get("variable", {}).get("name")).lower()
+        if self.has_real_current_limit:
+            settable, mutability = name == "realcurrentlimit", self.limit_mutability
+        else:
+            settable, mutability = name == "maxcurrent", self.max_current_mutability
+        if not settable:
+            return "Rejected" if self._connector_value(name) is not None else "UnknownVariable"
         if item.get("component", {}).get("name") != "ConnectorCtrlr":
             return "UnknownComponent"
-        if self.max_current_mutability == "ReadOnly":
+        if mutability == "ReadOnly":
             return "Rejected"
         value = item.get("attributeValue")
         try:
@@ -615,6 +721,8 @@ class FakeCharger:
         except (TypeError, ValueError):
             return "Rejected"
         if amps < 0 or amps > self.ceiling or (amps == 0 and not self.accept_zero):
+            return "Rejected"
+        if self.reject_below is not None and amps < self.reject_below:
             return "Rejected"
         return "Accepted"
 
@@ -631,7 +739,12 @@ class FakeCharger:
             self._check_item(item)
             status = self.set_status_for(item)
             if status == "Accepted" and not self.ignore_writes:
+                self.car_state()  # settle the car at the old limit first
                 self.max_current = float(item["attributeValue"])
+                if self.limit_in_force < self.suspend_below:
+                    self._suspended, self._resume_at = True, None
+                else:
+                    self._limit_written()
             results.append(
                 {
                     "attributeStatus": status,
@@ -641,8 +754,13 @@ class FakeCharger:
             )
         return web.json_response(_envelope(200, "success", {"setVariableResult": results}))
 
+    @property
+    def _settable_name(self) -> str:
+        return "realcurrentlimit" if self.has_real_current_limit else "maxcurrent"
+
     def _check_item(self, item: Any) -> None:
-        """Record a violation for any write other than the connector's MaxCurrent."""
+        """Record a violation for any write other than the connector's RealCurrentLimit
+        (or MaxCurrent, the permitted fallback, when there is no RealCurrentLimit)."""
         component = item.get("component") if isinstance(item, dict) else None
         variable = item.get("variable") if isinstance(item, dict) else None
         if (
@@ -650,7 +768,7 @@ class FakeCharger:
             or component.get("name") != "ConnectorCtrlr"
             or component.get("evse") != {"id": 1, "connectorId": 1}
             or not isinstance(variable, dict)
-            or str(variable.get("name")).lower() != "maxcurrent"
+            or str(variable.get("name")).lower() != self._settable_name
         ):
             self.violations.append(f"SetVariables item {json.dumps(item)}")
 

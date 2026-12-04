@@ -61,6 +61,7 @@ option.
 
 The stop button is still part of this decision but is not built: the
 firmware's local API has no start, stop or availability call
-([protocol.md](../protocol.md#pause-and-stop)). Pause is delivered as a 0 A
-current limit. Stop follows once the prototype's `discover` run finds a local
+([protocol.md](../protocol.md#pause-and-stop)). Pause is delivered as a
+current limit below the charging floor (_corrected the same day:_ 1 A, not
+0 A — the charger rejects 0 and suspends the session itself at 1–5 A). Stop follows once the prototype's `discover` run finds a local
 call that ends a session without touching the Swtch link.

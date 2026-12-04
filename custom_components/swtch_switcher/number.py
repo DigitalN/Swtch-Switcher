@@ -34,9 +34,13 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
     _attr_native_step = 1
 
     def __init__(self, coordinator: SwtchCoordinator) -> None:
-        """Create the number; its maximum is the hardware ceiling option."""
+        """Create the number."""
         super().__init__(coordinator, "current_limit")
-        self._attr_native_max_value = coordinator.current_ceiling
+
+    @property
+    def native_max_value(self) -> float:
+        """The hardware ceiling the charger reports, so it follows the DIP switch."""
+        return float(self.coordinator.current_ceiling)
 
     @property
     def available(self) -> bool:
@@ -45,11 +49,18 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
 
     @property
     def native_value(self) -> float | None:
-        """The charger's current limit; while paused, the resume current."""
+        """The charger's current limit; while paused, the resume current.
+
+        Never above the hardware ceiling: the charger's limit can read higher
+        (48 A behind a 32 A DIP switch), but the car never gets more than the
+        ceiling, and the number must not show a value above its own maximum.
+        """
         limit = self.coordinator.current_limit
-        if limit == 0:
+        if limit is None:
+            return None
+        if self.coordinator.paused:
             return float(self.coordinator.resume_current)
-        return limit
+        return min(limit, float(self.coordinator.current_ceiling))
 
     async def async_set_native_value(self, value: float) -> None:
         """Write the new limit; while paused, only change the resume current."""
