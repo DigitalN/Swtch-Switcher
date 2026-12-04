@@ -105,7 +105,7 @@ async def test_while_paused_it_sets_the_resume_current_without_unpausing(
 
     await set_limit(hass, 10)
 
-    assert charger.writes == [0]  # nothing written: still paused
+    assert charger.writes == [1]  # nothing more written: still paused
     assert hass.states.get(PAUSE).state == STATE_ON
     assert hass.states.get(CURRENT_LIMIT).state == "10.0"
 
@@ -113,7 +113,7 @@ async def test_while_paused_it_sets_the_resume_current_without_unpausing(
         SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: PAUSE}, blocking=True
     )
 
-    assert charger.writes == [0, 10]
+    assert charger.writes == [1, 10]
     assert hass.states.get(CURRENT_LIMIT).state == "10.0"
 
 

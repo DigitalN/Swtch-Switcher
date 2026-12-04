@@ -30,6 +30,7 @@ from .const import (
     DOMAIN,
     HIGHEST_CURRENT_CEILING,
     MIN_CURRENT,
+    PAUSE_CURRENT,
 )
 from .models import ChargerStatus, CurrentLimit, NetworkStatus
 
@@ -127,7 +128,7 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
 
     @property
     def current_limit(self) -> float | None:
-        """The charger's current limit in A (0 = paused).
+        """The charger's current limit in A (below MIN_CURRENT = paused).
 
         None when it is unknown or the charger will not let it be written, so
         the controls built on it are unavailable.
@@ -138,6 +139,16 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         if limit.amps is None or not limit.writable:
             return None
         return limit.amps
+
+    @property
+    def paused(self) -> bool | None:
+        """Whether the charger is paused; None when its limit is unknown.
+
+        Below MIN_CURRENT the charger suspends the car (SuspendedEVSE) with the
+        session still open: that is a pause, whatever set it.
+        """
+        limit = self.current_limit
+        return None if limit is None else limit < MIN_CURRENT
 
     @property
     def current_ceiling(self) -> int:
@@ -176,6 +187,11 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         self._resume_current = amps
         await self._store.async_save({RESUME_CURRENT: amps})
 
+    async def _async_remember_resume_current(self, amps: float | None) -> None:
+        """Remember a limit the car charges at; a pause setting is never one."""
+        if amps is not None and amps >= MIN_CURRENT:
+            await self.async_set_resume_current(round(amps))
+
     async def async_set_current_limit(self, amps: int) -> None:
         """Set the current limit the owner asked for.
 
@@ -185,18 +201,21 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         does not go through.
         """
         async with self._write_lock:
-            if self.current_limit == 0:
+            if self.paused:
                 await self.async_set_resume_current(amps)
                 self.async_update_listeners()
                 return
             await self._async_write_limit(amps)
 
     async def async_pause(self) -> None:
-        """Hold the charger at 0 A; the session stays open."""
+        """Suspend charging with the session still open.
+
+        The charger rejects 0 A but suspends the car at any setting below
+        MIN_CURRENT, so pausing writes PAUSE_CURRENT.
+        """
         async with self._write_lock:
-            if amps := round(self.current_limit or 0):
-                await self.async_set_resume_current(amps)
-            await self._async_write_limit(0)
+            await self._async_remember_resume_current(self.current_limit)
+            await self._async_write_limit(PAUSE_CURRENT)
 
     async def async_resume(self) -> None:
         """Give the car the resume current again."""
@@ -217,8 +236,7 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
                 translation_key=_write_error_key(err),
                 translation_placeholders={"host": self.client.host},
             ) from err
-        if amps > 0:
-            await self.async_set_resume_current(amps)
+        await self._async_remember_resume_current(amps)
         await self.async_refresh()
 
     async def _async_update_data(self) -> SwtchData:
@@ -239,8 +257,7 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
             # entities must say so, or the owner's alert never fires.
             self._set_link_state(LinkState.API_ERROR, problem)
         self._update_device(status)
-        if limit is not None and (amps := round(limit.amps or 0)):
-            await self.async_set_resume_current(amps)
+        await self._async_remember_resume_current(limit.amps if limit else None)
         return SwtchData(status=status, network=network, limit=limit)
 
     async def _async_read_limit(

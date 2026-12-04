@@ -114,11 +114,11 @@ async def test_status_parsing_is_tolerant(client: ChargerClient, charger: FakeCh
         connector_status="SuspendedEV",
         availability=None,
         occupied=False,
-        current=None,
+        current=0.0,  # not charging: the reported current is not trusted
         voltage=240.0,
         meter_wh=None,
     )
-    assert status.power_w is None
+    assert status.power_w == 0.0
 
 
 @pytest.mark.parametrize(
@@ -344,10 +344,35 @@ async def test_set_omits_attr_type_when_unknown(
     assert charger.max_current == 8
 
 
-async def test_zero_pauses(client: ChargerClient, charger: FakeCharger) -> None:
-    await client.async_set_current_limit(0)
-    assert charger.max_current == 0
-    assert (await client.async_get_status()).current == 0.0
+async def test_one_amp_pauses_and_the_stale_current_reads_zero(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    await client.async_set_current_limit(1)
+    status = await client.async_get_status()
+    assert (status.connector_status, status.current, status.power_w) == ("SuspendedEVSE", 0.0, 0.0)
+    raw = await client.async_get_raw("GetChargingStationInfo")
+    assert raw["csInfo"]["evses"][0]["connectors"][0]["current"] == "31.52"  # frozen, as live
+
+
+async def test_zero_is_rejected_as_on_the_live_charger(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    with pytest.raises(ChargerCommandRejected):
+        await client.async_set_current_limit(0)
+
+
+async def test_resuming_reads_suspended_ev_until_the_car_ramps_up(
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    charger.resume_delay = 15  # live: ~15 s before the car draws again
+    await client.async_set_current_limit(1)
+    await client.async_set_current_limit(32)
+
+    status = await client.async_get_status()
+    assert (status.connector_status, status.current) == ("SuspendedEV", 0.0)
+    freezer.tick(16)
+    status = await client.async_get_status()
+    assert (status.connector_status, status.current) == ("Charging", 31.52)
 
 
 async def test_negative_amps_is_a_value_error_before_any_request(
@@ -901,3 +926,38 @@ async def test_stalled_web_ui_script_backs_off_instead_of_refetching_every_poll(
             await client.async_get_status()
 
     assert charger.webui_fetches == 1
+
+
+@pytest.mark.parametrize(
+    ("cp_status", "expected"),
+    [("SuspendedEVSE", 0.0), ("SuspendedEV", 0.0), ("Available", 0.0), ("charging", 5.83)],
+)
+async def test_current_is_trusted_only_while_charging(
+    client: ChargerClient, charger: FakeCharger, cp_status: str, expected: float
+) -> None:
+    # Live: while suspended the charger keeps reporting the last current (5.83 A).
+    charger.cs_info_override = {
+        "evses": [{"connectors": [{"cpStatus": cp_status, "current": "5.83", "voltage": "239.53"}]}]
+    }
+    status = await client.async_get_status()
+    assert status.current == expected
+    assert status.voltage == 239.53
+    assert status.power_w == pytest.approx(expected * 239.53)
+
+
+async def test_unparsable_current_while_charging_is_none(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.cs_info_override = {
+        "evses": [{"connectors": [{"cpStatus": "Charging", "current": "n/a"}]}]
+    }
+    status = await client.async_get_status()
+    assert status.current is None
+    assert status.power_w is None
+
+
+async def test_current_without_a_status_is_kept(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    charger.cs_info_override = {"evses": [{"connectors": [{"current": "5.83"}]}]}
+    assert (await client.async_get_status()).current == 5.83

@@ -58,7 +58,7 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
         limit = self.coordinator.current_limit
         if limit is None:
             return None
-        if limit == 0:
+        if self.coordinator.paused:
             return float(self.coordinator.resume_current)
         return min(limit, float(self.coordinator.current_ceiling))
 

@@ -58,8 +58,8 @@ reference, read from the firmware's own web UI code, is
   6 A is the lowest current a J1772 charger can offer, and the top is the
   charger's own `MaxHardCurrent`, read live, so it follows the switch).
 - **Switch:** pause / resume (session stays open): sets the current limit to
-  0 A and restores the previous limit on resume. Unproven until the prototype's
-  `test-pause` runs.
+  1 A, which makes the charger suspend the session itself, and restores the
+  previous limit on resume. Proven live.
 - **Button:** stop (ends the session) — **not built yet.** The firmware's local
   API has no start, stop or availability call (see
   [protocol.md](protocol.md#pause-and-stop)); the prototype's `discover` lists
@@ -100,9 +100,14 @@ the integration (steps 2–4) are built and tested against a fake charger.
 a local write of the connector's `RealCurrentLimit` took the car from 31.6 A
 to 11.7 A and to 23.7 A within seconds and held for minutes, confirmed by the
 home inverter's load power ([protocol.md](protocol.md)). The assumption holds
-for the current limit. Pause (0 A) is still unproven until `test-pause` runs;
-whether Swtch ever re-asserts the limit over hours or across sessions is the
-next thing to watch.
+for the current limit.
+
+**Go, for pause.** A floor test showed 6 A is the lowest current that charges;
+any limit from 1 to 5 A makes the charger suspend the session itself
+(`SuspendedEVSE`, contactors open, session open), and 0 A is rejected. Pause is
+therefore a 1 A limit, and the car resumed by itself within a minute when the
+limit went back up. Whether Swtch ever re-asserts the limit over hours or
+across sessions is the next thing to watch.
 
 ## Open risks
 
