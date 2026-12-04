@@ -20,10 +20,13 @@ Commands:
   test-pause   The same with 0 A: does the draw go to ~0 with the session open?
   restore      Sets the current limit to --amps N. For manual recovery only.
 
-Once the test value has been sent, Ctrl-C, SIGTERM and SIGHUP all stop the
-test and restore the original limit; further signals during the restore are
-ignored ("still restoring, please wait"). If the restore fails, a RESTORE
-FAILED banner says how to put the limit back by hand, and the exit code is 3.
+Once the test value has been sent, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT all
+stop the test and restore the original limit; further signals during the
+restore are ignored ("still restoring, please wait"). If the restore fails, a
+RESTORE FAILED banner says how to put the limit back by hand, and the exit
+code is 3. Every line is also appended to prototype-<timestamp>.log in the
+current directory (or --log-dir), and a lost terminal (SSH drop) never stops
+the restore.
 
 The tool only ever calls the client's read methods and
 async_set_current_limit (the ChargerApi protocol below lists exactly those;
@@ -57,7 +60,7 @@ import types
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TextIO
 
 if TYPE_CHECKING:
     from custom_components.swtch_switcher.models import ChargerStatus, CurrentLimit, NetworkStatus
@@ -82,9 +85,9 @@ def load_api() -> types.ModuleType:
 
 
 _const = _load("const")
-MIN_AMPS: int = _const.MIN_CURRENT  # J1772 minimum; 0 is only used by test-pause
-DEFAULT_CEILING: int = _const.DEFAULT_CURRENT_CEILING
-HARDWARE_MAX_AMPS: int = _const.HIGHEST_CURRENT_CEILING
+MIN_CURRENT: int = _const.MIN_CURRENT  # J1772 minimum; 0 is only used by test-pause
+DEFAULT_CURRENT_CEILING: int = _const.DEFAULT_CURRENT_CEILING
+HIGHEST_CURRENT_CEILING: int = _const.HIGHEST_CURRENT_CEILING
 DRAWING_THRESHOLD = 1.0  # A: below this the car is not charging
 DROP_TOLERANCE = 0.5  # A: draw <= target + this counts as "dropped to the target"
 RESTORE_ATTEMPTS = 3
@@ -92,7 +95,7 @@ RESTORE_RETRY_DELAY = 2.0  # seconds
 # Connector states that mean no session is running (lower-cased).
 IDLE_STATUSES = frozenset({"available", "idle", "finishing", "unavailable", "faulted"})
 # Signals that, once the test value is sent, stop the test and restore.
-RESTORE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+RESTORE_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # Keys whose values discover never prints.
 SECRET_KEY = re.compile(r"pass|pwd|psk|secret|token|credential|cookie", re.IGNORECASE)
 
@@ -121,6 +124,51 @@ PLAUSIBLE_VARIABLES: tuple[tuple[str, str], ...] = (
 Out = Callable[[str], None]
 Sleep = Callable[[float], Awaitable[None]]
 Confirm = Callable[[str], bool]
+
+
+def _silence_std() -> None:
+    """The terminal is gone: send stdout/stderr to /dev/null so nothing raises again."""
+    try:
+        devnull = open(os.devnull, "w")  # noqa: SIM115 - lives until the process exits
+    except OSError:
+        return
+    sys.stdout = sys.stderr = devnull
+
+
+def safe_print(text: str) -> None:
+    """Print a line; a dropped terminal (OSError, e.g. EIO / EPIPE) is swallowed."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        _silence_std()
+
+
+def _never_raise(out: Out) -> Out:
+    """Wrap an output function so a failing write can never stop a restore."""
+
+    def write(text: str) -> None:
+        try:
+            out(text)
+        except Exception:  # output is best effort; the restore is not
+            _silence_std()
+
+    return write
+
+
+class LogOutput:
+    """Prints each line and appends it to a log file; never raises."""
+
+    def __init__(self, log: TextIO | None) -> None:
+        self._log = log
+
+    def __call__(self, text: str) -> None:
+        if self._log is not None:
+            try:
+                self._log.write(text + "\n")
+                self._log.flush()
+            except (OSError, ValueError):
+                self._log = None
+        safe_print(text)
 
 
 class ChargerApi(Protocol):
@@ -187,7 +235,6 @@ def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Ver
 
     baseline: the reading just before the limit was set; samples: the polls after.
     """
-    what = "pause (0 A)" if target == 0 else f"limit of {target} A"
     if baseline.current is None or baseline.current < DRAWING_THRESHOLD:
         return Verdict.INCONCLUSIVE, "the car was not drawing current when the test started"
     if baseline.current <= target + DROP_TOLERANCE:
@@ -199,13 +246,28 @@ def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Ver
     known = [s for s in samples if s.limit is not None]
     if not known:
         return Verdict.INCONCLUSIVE, "the limit could not be read back"
-    first = known[0].limit
-    if first != target:
+    matched = next((i for i, s in enumerate(known) if s.limit == target), None)
+    if matched is None:
         return Verdict.NOT_APPLIED, (
-            f"the first read-back was {first:g} A, not {target} A: the charger never applied "
-            "the value or clamped it (to a firmware minimum or maximum?); nothing was seen "
-            "putting a value back"
+            f"the limit never read back as {target} A (first {known[0].limit:g} A): the charger "
+            "never applied the value or clamped it (to a firmware minimum or maximum?); "
+            "nothing was seen putting a value back"
         )
+    verdict, reason = _judge_applied(target, baseline, samples, known[matched:])
+    if matched:
+        reason += (
+            f" (the read-back lagged: it first showed {target} A at "
+            f"+{known[matched].elapsed:.0f}s, judged from there on)"
+        )
+    return verdict, reason
+
+
+def _judge_applied(
+    target: int, baseline: Sample, samples: Sequence[Sample], known: Sequence[Sample]
+) -> tuple[Verdict, str]:
+    """judge() once the read-back has shown the target; known starts at that read-back."""
+    assert baseline.current is not None
+    what = "pause (0 A)" if target == 0 else f"limit of {target} A"
     if len(known) >= 2 and known[-1].limit != target and known[-2].limit != target:
         moved = next(s for s in known if s.limit != target)
         return Verdict.REVERTED, (
@@ -358,12 +420,13 @@ class _SignalGuard:
     def _handle(self, sig: int) -> None:
         if self.received is None:
             self.received = sig
+            # Cancel before any output: after an SSH drop, writing can fail.
+            if self._task is not None:
+                self._task.cancel()
             self._out(
                 f"\nGot {signal.Signals(sig).name}: stopping the test and restoring the "
                 "original limit ..."
             )
-            if self._task is not None:
-                self._task.cancel()
         else:
             self._out("Still restoring, please wait.")
 
@@ -380,7 +443,7 @@ async def run_override_test(
     *,
     watch: float,
     interval: float,
-    out: Out = print,
+    out: Out = safe_print,
     yes: bool = False,
     confirm: Confirm | None = None,
     sleep: Sleep = asyncio.sleep,
@@ -392,6 +455,7 @@ async def run_override_test(
     sent, always restores the original limit; raises RestoreFailed if that
     fails, and Interrupted (after restoring) if a signal stopped the test.
     """
+    out = _never_raise(out)
     original = await client.async_get_current_limit()
     if original.amps is None:
         out("Cannot read the current limit; refusing to change anything.")
@@ -484,8 +548,9 @@ def redact(value: Any) -> Any:
     return value
 
 
-async def discover(client: ChargerApi, *, out: Out = print) -> None:
+async def discover(client: ChargerApi, *, out: Out = safe_print) -> None:
     """Read-only survey of what the charger exposes, safe to paste back."""
+    out = _never_raise(out)
 
     async def section(title: str, read: Callable[[], Awaitable[Any]]) -> None:
         out(f"\n== {title} ==")
@@ -549,6 +614,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="override the web UI's factory password (or set SWTCH_PASSWORD)",
     )
     parser.add_argument("--timeout", type=float, default=10.0, help="seconds per request")
+    parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path(),
+        help="folder for the prototype-<timestamp>.log file (default: the current folder)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("discover", help="read-only survey of the charger")
@@ -563,8 +634,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     test_limit.add_argument(
         "--ceiling",
         type=int,
-        default=DEFAULT_CEILING,
-        help=f"highest --amps allowed (default {DEFAULT_CEILING})",
+        default=DEFAULT_CURRENT_CEILING,
+        help=f"highest --amps allowed (default {DEFAULT_CURRENT_CEILING})",
     )
     watch_options(test_limit)
 
@@ -572,19 +643,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     watch_options(test_pause)
 
     restore = commands.add_parser("restore", help="set the limit by hand (manual recovery)")
-    restore.add_argument("--amps", type=int, required=True, help=f"0..{HARDWARE_MAX_AMPS}")
+    restore.add_argument("--amps", type=int, required=True, help=f"0..{HIGHEST_CURRENT_CEILING}")
 
     args = parser.parse_args(argv)
-    if args.command == "test-limit" and not MIN_AMPS <= args.amps <= args.ceiling:
-        parser.error(f"--amps must be between {MIN_AMPS} and --ceiling ({args.ceiling})")
-    if args.command == "restore" and not 0 <= args.amps <= HARDWARE_MAX_AMPS:
-        parser.error(f"--amps must be between 0 and {HARDWARE_MAX_AMPS}")
+    if args.command == "test-limit" and not MIN_CURRENT <= args.amps <= args.ceiling:
+        parser.error(f"--amps must be between {MIN_CURRENT} and --ceiling ({args.ceiling})")
+    if args.command == "restore" and not 0 <= args.amps <= HIGHEST_CURRENT_CEILING:
+        parser.error(f"--amps must be between 0 and {HIGHEST_CURRENT_CEILING}")
     if args.command in ("test-limit", "test-pause") and (args.watch <= 0 or args.interval <= 0):
         parser.error("--watch and --interval must be positive")
     return args
 
 
-async def _main(args: argparse.Namespace) -> int:
+async def _run(args: argparse.Namespace, out: Out) -> int:
     import aiohttp  # keep --help working without aiohttp
 
     api = load_api()
@@ -599,12 +670,12 @@ async def _main(args: argparse.Namespace) -> int:
         )
         try:
             if args.command == "discover":
-                await discover(client)
+                await discover(client, out=out)
                 return 0
             if args.command == "restore":
                 await client.async_set_current_limit(args.amps)
                 read_back = (await client.async_get_current_limit()).amps
-                print(f"Current limit set to {args.amps} A (read back: {_fmt(read_back, 'A')}).")
+                out(f"Current limit set to {args.amps} A (read back: {_fmt(read_back, 'A')}).")
                 return 0
             target = 0 if args.command == "test-pause" else args.amps
             verdict = await run_override_test(
@@ -612,6 +683,7 @@ async def _main(args: argparse.Namespace) -> int:
                 target,
                 watch=args.watch,
                 interval=args.interval,
+                out=out,
                 yes=args.yes,
                 host=args.host,
             )
@@ -621,16 +693,28 @@ async def _main(args: argparse.Namespace) -> int:
         except Interrupted as err:
             return 128 + err.signum
         except charger_error as err:
-            print(f"Error: {err}", file=sys.stderr)
+            out(f"Error: {err}")
             return 1
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    log_path = (args.log_dir / f"prototype-{time.strftime('%Y%m%d-%H%M%S')}.log").resolve()
     try:
-        return asyncio.run(_main(args))
+        log: TextIO | None = open(log_path, "a", encoding="utf-8")  # noqa: SIM115
+    except OSError as err:
+        log = None
+        safe_print(f"(cannot write the log file {log_path}: {err})")
+    out = LogOutput(log)
+    if log is not None:
+        out(f"Logging to {log_path}")
+    try:
+        return asyncio.run(_run(args, out))
     except KeyboardInterrupt:
         return 130
+    finally:
+        if log is not None:
+            log.close()
 
 
 if __name__ == "__main__":

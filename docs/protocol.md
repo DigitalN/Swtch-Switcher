@@ -152,8 +152,10 @@ Responses are **not** encrypted.
   ```
 
   → `data.setVariableResult` = list of `{attributeStatus, variable, ...}`.
-  `attributeStatus` `"Accepted"` means applied; `"Rejected"` (and anything
-  else) means not applied, even though the envelope `code` is 200. This is
+  The web UI shows the first `attributeStatus` (and flags `"Rejected"`), but
+  its callers only check the envelope `code`. That `"Accepted"` means applied
+  and anything else means not applied, even with `code` 200, is OCPP's meaning
+  (**Inference** for this firmware); the client follows it. This is
   what the firmware's own "Connector → Limit Current (A)" screen sends; it is
   **not** `SetChargingStationInfo`. The screen sends every writable connector
   variable in one batch; the client sends only `MaxCurrent`. Whether the

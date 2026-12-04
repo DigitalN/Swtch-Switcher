@@ -7,6 +7,7 @@ whatever error a test puts in it.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -65,6 +66,9 @@ class FakeCharger:
         self.limit_error: Exception | None = None
         # An exception to raise from async_set_current_limit.
         self.write_error: Exception | None = None
+        # Seconds a write takes, and set as soon as one starts: for races.
+        self.write_delay = 0.0
+        self.write_started = asyncio.Event()
         self.client: MagicMock = create_autospec(ChargerClient, instance=True)
         self.client.host = HOST
         self.client.async_get_status.side_effect = self._get_status
@@ -99,7 +103,10 @@ class FakeCharger:
             raise self.limit_error
         return self.limit
 
-    def _set_limit(self, amps: int) -> None:
+    async def _set_limit(self, amps: int) -> None:
+        self.write_started.set()
+        if self.write_delay:
+            await asyncio.sleep(self.write_delay)
         if self.write_error:
             raise self.write_error
         self.limit = replace(self.limit, amps=float(amps))

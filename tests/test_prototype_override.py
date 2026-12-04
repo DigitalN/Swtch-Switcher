@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
 import signal
 import sys
 from collections.abc import AsyncIterator
@@ -80,6 +81,23 @@ def test_firmware_clamp_of_pause_is_not_applied_not_reverted() -> None:
     assert verdict is Verdict.NOT_APPLIED
     assert "clamp" in reason
     assert "Swtch" not in reason
+
+
+def test_a_lagging_read_back_is_judged_from_its_first_match() -> None:
+    samples = [
+        sample(31.0, 32, elapsed=5),
+        sample(15.0, 10, elapsed=10),
+        sample(10.2, 10, elapsed=15),
+        sample(9.8, 10, elapsed=20),
+    ]
+    verdict, reason = tool.judge(10, BASELINE, samples)
+    assert verdict is Verdict.HOLDS
+    assert "+10s" in reason  # the lag is reported
+
+
+def test_lagging_read_back_that_later_reverts_is_reverted() -> None:
+    samples = [sample(31.0, 32), sample(10.0, 10), sample(31.0, 32), sample(31.0, 32)]
+    assert tool.judge(10, BASELINE, samples)[0] is Verdict.REVERTED
 
 
 @pytest.mark.parametrize(
@@ -379,7 +397,9 @@ def test_cli_accepts_in_range_amps(argv: list[str]) -> None:
 # --- signals, against the real CLI in a subprocess ---------------------------------- #
 
 
-async def _start_tool(charger: FakeCharger, *args: str) -> asyncio.subprocess.Process:
+async def _start_tool(
+    charger: FakeCharger, log_dir: Path, *args: str
+) -> asyncio.subprocess.Process:
     """Run the CLI against the fake; return once the test write has reached it."""
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -388,9 +408,12 @@ async def _start_tool(charger: FakeCharger, *args: str) -> asyncio.subprocess.Pr
         charger.host,
         "--timeout",
         "5",
+        "--log-dir",
+        str(log_dir),
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        cwd=log_dir,
     )
     for _ in range(1000):
         if charger.writes:
@@ -411,11 +434,13 @@ async def _finish(proc: asyncio.subprocess.Process) -> str:
     return stdout.decode()
 
 
-@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGQUIT])
 async def test_a_signal_after_the_test_write_restores(
-    charger: FakeCharger, signum: signal.Signals
+    charger: FakeCharger, signum: signal.Signals, tmp_path: Path
 ) -> None:
-    proc = await _start_tool(charger, "test-pause", "--watch", "60", "--interval", "0.05", "--yes")
+    proc = await _start_tool(
+        charger, tmp_path, "test-pause", "--watch", "60", "--interval", "0.05", "--yes"
+    )
     assert charger.max_current == 0
     proc.send_signal(signum)
     output = await _finish(proc)
@@ -427,11 +452,16 @@ async def test_a_signal_after_the_test_write_restores(
     assert proc.returncode == 128 + signum
 
 
-async def test_double_ctrl_c_still_restores(charger: FakeCharger) -> None:
-    proc = await _start_tool(charger, "test-pause", "--watch", "60", "--interval", "0.05", "--yes")
-    charger.delay = 0.4  # make the restore slow enough for a second Ctrl-C to land in it
+async def test_double_ctrl_c_still_restores(charger: FakeCharger, tmp_path: Path) -> None:
+    proc = await _start_tool(
+        charger, tmp_path, "test-pause", "--watch", "60", "--interval", "0.05", "--yes"
+    )
+    charger.delay = 0.5  # hold the restore write so the second Ctrl-C lands inside it
     proc.send_signal(signal.SIGINT)
-    await asyncio.sleep(0.6)
+    for _ in range(1000):  # wait until the restore write has reached the fake
+        if charger.requests.count("POST /api/ocpp/SetVariables") >= 2:
+            break
+        await asyncio.sleep(0.01)
     proc.send_signal(signal.SIGINT)
     output = await _finish(proc)
 
@@ -439,3 +469,64 @@ async def test_double_ctrl_c_still_restores(charger: FakeCharger) -> None:
     assert "still restoring, please wait" in output.lower()
     assert "Restored the current limit to 32 A" in output
     assert proc.returncode == 130
+
+
+def _read_log(folder: Path) -> str:
+    (log,) = folder.glob("prototype-*.log")
+    return log.read_text()
+
+
+async def test_dropped_terminal_then_sighup_still_restores_and_logs(
+    charger: FakeCharger, tmp_path: Path
+) -> None:
+    """The SSH-drop probe: the terminal is gone (every write fails), SIGHUP
+    follows, and the first restore write fails once. The limit must still be
+    restored, and the log file must hold the record."""
+    read_end, write_end = os.pipe()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(TOOL_PATH),
+            "--host",
+            charger.host,
+            "--timeout",
+            "5",
+            "--log-dir",
+            str(tmp_path),
+            "test-pause",
+            "--watch",
+            "60",
+            "--interval",
+            "0.05",
+            "--yes",
+            stdout=write_end,
+            stderr=write_end,
+            cwd=tmp_path,
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},  # like a terminal: every print writes
+        )
+    finally:
+        os.close(write_end)
+    try:
+        for _ in range(1000):
+            if charger.writes:
+                break
+            await asyncio.sleep(0.02)
+        assert charger.max_current == 0
+        os.close(read_end)  # the terminal goes: every later print raises an OSError (EPIPE)
+        read_end = -1
+        charger.fail_next_writes = 1  # the first restore attempt fails, the next works
+        proc.send_signal(signal.SIGHUP)
+        await asyncio.wait_for(proc.wait(), 30)
+    finally:
+        if read_end != -1:
+            os.close(read_end)
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+    assert charger.max_current == 32
+    assert proc.returncode == 128 + signal.SIGHUP
+    text = _read_log(tmp_path)
+    assert "Restore attempt 1/3 failed" in text
+    assert "Restored the current limit to 32 A" in text
+    assert "verdict" in text.lower()

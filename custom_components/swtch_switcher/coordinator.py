@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
@@ -75,6 +76,17 @@ def _write_error_key(err: ChargerError) -> str:
     return "unsupported"
 
 
+def _limit_problem(limit: CurrentLimit | None, error: ChargerProtocolError | None) -> str | None:
+    """Why the current limit cannot be set or paused, or None if it can."""
+    if limit is None:
+        return f"the charger did not give its current limit ({error})"
+    if limit.amps is None:
+        return "the charger gave no value for its current limit"
+    if not limit.writable:
+        return "the charger's current limit is read-only"
+    return None
+
+
 def _link_state_for(err: ChargerError) -> LinkState:
     if isinstance(err, ChargerAuthError):
         return LinkState.AUTH_FAILED
@@ -110,6 +122,8 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         # The limit charging resumes at after a pause; see resume_current.
         self._resume_current: int | None = None
         self._store = resume_store(hass, entry)
+        # One write at a time, across the number and the pause switch.
+        self._write_lock = asyncio.Lock()
 
     @property
     def current_limit(self) -> float | None:
@@ -155,10 +169,37 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         await self._store.async_save({RESUME_CURRENT: amps})
 
     async def async_set_current_limit(self, amps: int) -> None:
-        """Write a current limit to the charger, then read it back.
+        """Set the current limit the owner asked for.
 
+        While paused, only the resume current changes, so the charger stays
+        paused. Otherwise the limit is written to the charger and read back.
         Raises HomeAssistantError, with a message for the owner, if the write
         does not go through.
+        """
+        async with self._write_lock:
+            if self.current_limit == 0:
+                await self.async_set_resume_current(amps)
+                self.async_update_listeners()
+                return
+            await self._async_write_limit(amps)
+
+    async def async_pause(self) -> None:
+        """Hold the charger at 0 A; the session stays open."""
+        async with self._write_lock:
+            if amps := round(self.current_limit or 0):
+                await self.async_set_resume_current(amps)
+            await self._async_write_limit(0)
+
+    async def async_resume(self) -> None:
+        """Give the car the resume current again."""
+        async with self._write_lock:
+            await self._async_write_limit(self.resume_current)
+
+    async def _async_write_limit(self, amps: int) -> None:
+        """Write a current limit to the charger, then read it back.
+
+        Callers hold the write lock, so each decision above is made on the
+        state the previous write left behind.
         """
         try:
             await self.client.async_set_current_limit(amps)
@@ -172,16 +213,6 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
             await self.async_set_resume_current(amps)
         await self.async_refresh()
 
-    async def async_pause(self) -> None:
-        """Hold the charger at 0 A; the session stays open."""
-        if amps := round(self.current_limit or 0):
-            await self.async_set_resume_current(amps)
-        await self.async_set_current_limit(0)
-
-    async def async_resume(self) -> None:
-        """Give the car the resume current again."""
-        await self.async_set_current_limit(self.resume_current)
-
     async def _async_update_data(self) -> SwtchData:
         try:
             status = await self.client.async_get_status()
@@ -193,12 +224,12 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
             # row; _set_link_state reports a change of reason after that.
             self._set_link_state(state, err, poll_failed=True)
             raise UpdateFailed(f"Charger link is {state.value}: {err}") from err
-        if limit_error is None:
+        if (problem := _limit_problem(limit, limit_error)) is None:
             self._set_link_state(LinkState.CONNECTED)
         else:
             # Monitoring still works, but control is gone: the health
             # entities must say so, or the owner's alert never fires.
-            self._set_link_state(LinkState.API_ERROR, limit_error)
+            self._set_link_state(LinkState.API_ERROR, problem)
         self._update_device(status)
         if limit is not None and (amps := round(limit.amps or 0)):
             await self.async_set_resume_current(amps)
@@ -234,7 +265,7 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
             registry.async_update_device(device.id, model=model, sw_version=firmware)
 
     def _set_link_state(
-        self, state: LinkState, err: ChargerError | None = None, *, poll_failed: bool = False
+        self, state: LinkState, reason: object = None, *, poll_failed: bool = False
     ) -> None:
         """Record the link state; log each change once and tell the link entities.
 
@@ -249,14 +280,11 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
         previous_poll_failed = not self.last_update_success
         if poll_failed:
             if previous_poll_failed:
-                _LOGGER.warning("Charger link is %s: %s", state.value, err)
+                _LOGGER.warning("Charger link is %s: %s", state.value, reason)
                 self.async_update_listeners()
         elif state is LinkState.API_ERROR:
             _LOGGER.warning(
-                "Charger link is %s: the charger did not give its current limit,"
-                " so it cannot be set or paused: %s",
-                state.value,
-                err,
+                "Charger link is %s: %s, so it cannot be set or paused", state.value, reason
             )
         elif previous is LinkState.API_ERROR and not previous_poll_failed:
-            _LOGGER.info("Charger link is %s: the current limit can be read again", state.value)
+            _LOGGER.info("Charger link is %s: the current limit can be set again", state.value)

@@ -11,7 +11,8 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .coordinator import SwtchConfigEntry, SwtchCoordinator
 from .entity import SwtchEntity
 
-# Writes to the charger go one at a time.
+# One write at a time from this platform; the coordinator's write lock also
+# keeps writes from the number and the pause switch from overlapping.
 PARALLEL_UPDATES = 1
 
 

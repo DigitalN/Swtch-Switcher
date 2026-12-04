@@ -11,7 +11,8 @@ from .const import MIN_CURRENT
 from .coordinator import SwtchConfigEntry, SwtchCoordinator
 from .entity import SwtchEntity
 
-# Writes to the charger go one at a time.
+# One write at a time from this platform; the coordinator's write lock also
+# keeps writes from the number and the pause switch from overlapping.
 PARALLEL_UPDATES = 1
 
 
@@ -52,8 +53,4 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Write the new limit; while paused, only change the resume current."""
-        if self.coordinator.current_limit == 0:
-            await self.coordinator.async_set_resume_current(int(value))
-            self.coordinator.async_update_listeners()
-            return
         await self.coordinator.async_set_current_limit(int(value))

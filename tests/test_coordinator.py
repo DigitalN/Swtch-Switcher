@@ -14,6 +14,7 @@ from custom_components.swtch_switcher.api import (
     ChargerProtocolError,
     ChargerUnreachable,
 )
+from custom_components.swtch_switcher.models import CurrentLimit
 
 from .ha_helpers import FakeCharger, next_poll, patch_charger, setup_entry
 
@@ -108,3 +109,40 @@ async def test_unreachable_during_the_current_limit_read_fails_the_poll(
 
     assert hass.states.get(LINK_STATUS).state == "unreachable"
     assert hass.states.get(CURRENT).state == STATE_UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("locked", "logged_as"),
+    [
+        # A firmware update made MaxCurrent read-only: Swtch locked the API.
+        (CurrentLimit(amps=16.0, attribute_type="Actual", writable=False), "read-only"),
+        (CurrentLimit(amps=None, attribute_type="Actual", writable=True), "no value"),
+    ],
+)
+async def test_a_current_limit_that_cannot_be_used_shows_as_api_error(
+    hass: HomeAssistant,
+    charger: FakeCharger,
+    caplog: pytest.LogCaptureFixture,
+    locked: CurrentLimit,
+    logged_as: str,
+) -> None:
+    await setup_entry(hass)
+    usable = charger.limit
+
+    charger.limit = locked
+    await next_poll(hass)
+    await next_poll(hass)
+
+    assert hass.states.get(LINK_STATUS).state == "api_error"
+    assert hass.states.get(LINK).state == STATE_OFF
+    assert hass.states.get(CURRENT).state == "31.5"
+    assert hass.states.get(CURRENT_LIMIT).state == STATE_UNAVAILABLE
+    assert hass.states.get(PAUSE).state == STATE_UNAVAILABLE
+    assert len([r for r in caplog.records if logged_as in r.getMessage()]) == 1
+
+    charger.limit = usable
+    await next_poll(hass)
+
+    assert hass.states.get(LINK_STATUS).state == "connected"
+    assert hass.states.get(LINK).state == STATE_ON
+    assert hass.states.get(CURRENT_LIMIT).state == "16.0"
