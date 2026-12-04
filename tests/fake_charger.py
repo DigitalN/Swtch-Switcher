@@ -146,6 +146,7 @@ class FakeCharger:
       max_current_mutability ("ReadOnly" makes it unwritable),
       has_max_current (False removes it), max_current_name (the spelling
       listed), ignore_writes (answer Accepted but keep the old value),
+      fail_next_writes (answer the next N SetVariables with code 500 "busy"),
       extra_variables, ocpp_variables.
     - auth: username, password, token_lifetime, credentials_in_webui,
       clock_skew (seconds the charger's clock is ahead; negative = behind),
@@ -208,6 +209,7 @@ class FakeCharger:
         self.has_max_current = True
         self.max_current_name = "MaxCurrent"  # the spelling ListComponents lists
         self.ignore_writes = False  # SetVariables says Accepted but changes nothing
+        self.fail_next_writes = 0  # answer the next N SetVariables with envelope code 500
         self.ceiling = 32  # SetVariables rejects MaxCurrent above this
         self.accept_zero = True  # SetVariables rejects MaxCurrent = 0 when False
         # Extra raw variables listed after MaxCurrent.
@@ -583,6 +585,9 @@ class FakeCharger:
         body, failure = await self._authed_body(request)
         if failure is not None:
             return failure
+        if self.fail_next_writes > 0:
+            self.fail_next_writes -= 1
+            return web.json_response(_envelope(500, "busy"))
         results = []
         for item in body.get("setVariableData", []) if isinstance(body, dict) else []:
             self.writes.append(item)

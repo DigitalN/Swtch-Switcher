@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 
 import pytest
+from homeassistant.components.number import ATTR_VALUE, SERVICE_SET_VALUE
+from homeassistant.components.number import DOMAIN as NUMBER_DOMAIN
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.const import (
     ATTR_ENTITY_ID,
@@ -157,3 +160,38 @@ async def test_resume_never_asks_for_less_than_a_car_can_take(
     await resume(hass)
 
     assert charger.writes == [0, 6]
+
+
+@pytest.mark.parametrize("first", ["set_limit", "pause"])
+async def test_setting_the_limit_and_pausing_at_once_ends_paused_with_the_new_limit_to_resume(
+    hass: HomeAssistant, charger: FakeCharger, first: str
+) -> None:
+    await setup_entry(hass)
+    charger.write_delay = 0.05
+
+    async def set_limit_to_20() -> None:
+        await hass.services.async_call(
+            NUMBER_DOMAIN,
+            SERVICE_SET_VALUE,
+            {ATTR_ENTITY_ID: CURRENT_LIMIT, ATTR_VALUE: 20},
+            blocking=True,
+        )
+
+    calls = {"set_limit": set_limit_to_20, "pause": lambda: pause(hass)}
+    second = "pause" if first == "set_limit" else "set_limit"
+
+    # The second call arrives while the first one's write is on the wire.
+    first_call = hass.async_create_task(calls[first]())
+    await charger.write_started.wait()
+    second_call = hass.async_create_task(calls[second]())
+    await asyncio.gather(first_call, second_call)
+
+    assert charger.limit.amps == 0
+    assert hass.states.get(PAUSE).state == STATE_ON
+    assert hass.states.get(CURRENT_LIMIT).state == "20.0"  # the resume current
+
+    charger.write_delay = 0
+    await resume(hass)
+
+    assert charger.writes[-1] == 20
+    assert charger.limit.amps == 20

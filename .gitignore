@@ -13,3 +13,6 @@ venv/
 .mypy_cache/
 .ruff_cache/
 .coverage
+
+# Logs the prototype tool writes where it runs
+prototype-*.log

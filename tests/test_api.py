@@ -718,3 +718,18 @@ async def test_raw_reads_are_limited_to_the_two_get_endpoints(
     with pytest.raises(ValueError):
         await client.async_get_raw("SetChargingMode")
     assert charger.requests == []
+
+
+async def test_a_failed_reread_does_not_arm_the_throttle(
+    client: ChargerClient, charger: FakeCharger
+) -> None:
+    await client.async_get_status()
+    charger.rotate(password="N3w@Firmware")
+    charger.replies["/"] = (503, "settling after the update")  # the page is not back yet
+
+    with pytest.raises(ChargerProtocolError, match="503"):
+        await client.async_get_status()
+
+    del charger.replies["/"]
+    status = await client.async_get_status()  # re-reads at once and heals
+    assert status.connector_status == "Charging"

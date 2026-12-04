@@ -67,7 +67,9 @@ computer on the same network as the charger, at a moment you choose, with the
 car plugged in and charging for the `test-*` commands. If the integration is
 already installed, disable it first (Settings → Devices & services →
 Swtch-Switcher → ⋮ → Disable): the charger allows one login at a time, so the
-two would keep logging each other out. It needs Python 3.13+
+two would keep logging each other out. Over SSH, run it inside `tmux` or
+`screen` so a dropped connection doesn't end it; it always tries to restore
+the limit anyway, and keeps a log file of what it did. It needs Python 3.13+
 with `aiohttp` and `cryptography`:
 
 ```bash

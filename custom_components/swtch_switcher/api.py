@@ -396,7 +396,6 @@ class ChargerClient:
                     "; the web UI was re-read less than "
                     f"{WEBUI_REREAD_INTERVAL / 60:g} minutes ago, so not re-reading it yet"
                 ) from None
-            self._last_reread = now
             _LOGGER.debug(
                 "Login to the charger at %s rejected (%s); re-reading its web UI",
                 self._host,
@@ -405,6 +404,9 @@ class ChargerClient:
             fresh = await webui.async_fetch_login_settings(
                 self._session, self._host, request_timeout=self._timeout
             )
+            # Only a re-read that worked arms the throttle: right after a firmware
+            # update the page may fail for a while, and healing must not wait 10 min.
+            self._last_reread = time.monotonic()
             self._settings = fresh
             if self._effective(fresh) == self._effective(settings):
                 raise first.error(" and its web UI offers no different login settings") from None
