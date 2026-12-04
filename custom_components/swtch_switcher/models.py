@@ -62,9 +62,8 @@ class CurrentLimit:
 
     amps / attribute_type / writable / variable_name describe the settable
     limit: RealCurrentLimit on the live firmware (or MaxCurrent on firmware
-    without it). effective_amps is MaxCurrent, the limit in effect, which the
-    firmware derives as min(MaxHardCurrent, RealCurrentLimit, ...);
-    hardware_ceiling is MaxHardCurrent, the DIP switch.
+    without it). The charger holds the car's draw to RealCurrentLimit, under
+    the DIP-switch ceiling (verified live on v1.3.57.1).
     """
 
     amps: float | None  # the settable limit in A; 0 means paused; None if unparsable
@@ -72,5 +71,7 @@ class CurrentLimit:
     writable: bool  # False when its mutability is "ReadOnly"
     # Its name as the charger lists it (matched case-insensitively); written back as is.
     variable_name: str = "RealCurrentLimit"
-    effective_amps: float | None = None  # MaxCurrent: the limit in effect
+    # The charger's MaxCurrent variable. On v1.3.57.1 it reads the hardware
+    # ceiling and does NOT follow RealCurrentLimit: not the limit in effect.
+    max_current_amps: float | None = None
     hardware_ceiling: float | None = None  # MaxHardCurrent: the DIP-switch ceiling

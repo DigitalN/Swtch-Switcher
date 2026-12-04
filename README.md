@@ -12,10 +12,10 @@ connection to Swtch is never touched. See [docs/PLAN.md](docs/PLAN.md) for the
 design, [docs/adr/](docs/adr/) for the decisions and
 [docs/protocol.md](docs/protocol.md) for the API.
 
-> **Status: unproven on a real charger.** Monitoring is safe to use. The current
-> limit and pause rest on one assumption that only a live test can settle: that
-> a limit set locally holds while Swtch is driving the charger. Run the
-> prototype (below) before you rely on them.
+> **Status:** monitoring and the current limit are proven on a real charger
+> (firmware v1.3.57.1): a limit set locally took effect within seconds and held
+> while Swtch was driving the charger. Pause (0 A) is not yet proven; run the
+> prototype's `test-pause` (below) before you rely on it.
 
 ## What you get
 
