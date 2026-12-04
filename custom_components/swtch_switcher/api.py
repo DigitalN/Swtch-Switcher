@@ -34,8 +34,8 @@ _LOGGER = logging.getLogger(__name__)
 TOKEN_RENEW_MARGIN = 300.0  # seconds
 # While logins keep being refused, re-read the web UI at most this often.
 WEBUI_REREAD_INTERVAL = 600.0  # seconds
-# After a re-read that reached the charger but failed (HTTP error, no key found):
-# wait this long before the next, doubling each time up to WEBUI_REREAD_INTERVAL.
+# After a web-UI fetch that reached the charger but failed (HTTP error, no key
+# found): wait this long before the next, doubling up to WEBUI_REREAD_INTERVAL.
 WEBUI_REREAD_BACKOFF = 60.0  # seconds
 # The read-only GET endpoints async_get_raw may read.
 RAW_READ_ENDPOINTS = ("GetChargingStationInfo", "GetNetworkInfo")
@@ -112,8 +112,12 @@ class ChargerClient:
         self._renew_at = 0.0  # time.time() after which the token is renewed first
         self._login_lock = asyncio.Lock()
         self._limit: CurrentLimit | None = None  # the last MaxCurrent read
-        self._reread_not_before = 0.0  # time.monotonic() before which no re-read is made
-        self._reread_backoff = WEBUI_REREAD_BACKOFF
+        # One state for every web-UI fetch (the first, and re-reads after a refused
+        # login): no fetch before _fetch_not_before (time.monotonic()); while a
+        # failed fetch's error is stored, calls raise it without touching the network.
+        self._fetch_not_before = 0.0
+        self._fetch_error: ChargerProtocolError | None = None
+        self._fetch_backoff = WEBUI_REREAD_BACKOFF
 
     @property
     def host(self) -> str:
@@ -380,21 +384,59 @@ class ChargerClient:
 
     async def _async_settings(self) -> LoginSettings:
         if self._settings is None:
-            self._settings = await webui.async_fetch_login_settings(
+            return await self._async_fetch_settings(after_refusal=False)
+        return self._settings
+
+    def _raise_stored_fetch_error(self) -> None:
+        """While backing off after a failed fetch, raise its error (no network)."""
+        wait = self._fetch_not_before - time.monotonic()
+        if self._fetch_error is not None and wait > 0:
+            raise ChargerProtocolError(
+                f"{self._fetch_error} (trying its web UI again in {wait:.0f} s)"
+            )
+
+    async def _async_fetch_settings(self, *, after_refusal: bool) -> LoginSettings:
+        """Fetch the login settings from the web UI, through the one fetch state.
+
+        after_refusal: this is a re-read because the charger refused a login; a
+        successful one then throttles the next re-read for WEBUI_REREAD_INTERVAL.
+        """
+        self._raise_stored_fetch_error()
+        try:
+            fresh = await webui.async_fetch_login_settings(
                 self._session, self._host, request_timeout=self._timeout
             )
-        return self._settings
+        except ChargerProtocolError as err:
+            # The charger answered but the page was not usable (e.g. 503 while a
+            # firmware update settles, or a key we cannot parse): retry soon, but
+            # back off so a broken page is not downloaded on every poll.
+            self._fetch_error = err
+            self._fetch_not_before = time.monotonic() + self._fetch_backoff
+            self._fetch_backoff = min(self._fetch_backoff * 2, WEBUI_REREAD_INTERVAL)
+            raise
+        # (ChargerUnreachable passes through and arms nothing.)
+        self._fetch_error = None
+        self._fetch_backoff = WEBUI_REREAD_BACKOFF
+        self._fetch_not_before = time.monotonic() + WEBUI_REREAD_INTERVAL if after_refusal else 0.0
+        self._settings = fresh
+        return fresh
 
     async def _async_login(self) -> str:
         """Log in (lock held). Re-read the web UI once if the login is rejected."""
-        fetched_now = self._settings is None
+        self._raise_stored_fetch_error()
+        fetched_now = False
+        if self._settings is None or self._fetch_error is not None:
+            # No settings yet, or the last fetch failed and its backoff is over:
+            # fetch before trying a login that is known to be stale.
+            await self._async_fetch_settings(after_refusal=self._settings is not None)
+            fetched_now = True
         settings = await self._async_settings()
         try:
             return await self._async_try_login(settings)
         except _LoginRejected as first:
             if fetched_now:
                 raise first.error() from None
-            wait = self._reread_not_before - time.monotonic()
+            wait = self._fetch_not_before - time.monotonic()
             if wait > 0:
                 raise first.error(
                     f"; not re-reading the web UI again for another {wait:.0f} s"
@@ -404,20 +446,7 @@ class ChargerClient:
                 self._host,
                 first.reason,
             )
-            try:
-                fresh = await webui.async_fetch_login_settings(
-                    self._session, self._host, request_timeout=self._timeout
-                )
-            except ChargerProtocolError:
-                # The charger answered but the page was not usable (e.g. 503 while a
-                # firmware update settles, or a key we cannot parse): retry soon, but
-                # back off so a broken page is not downloaded on every poll.
-                self._reread_not_before = time.monotonic() + self._reread_backoff
-                self._reread_backoff = min(self._reread_backoff * 2, WEBUI_REREAD_INTERVAL)
-                raise
-            self._reread_not_before = time.monotonic() + WEBUI_REREAD_INTERVAL
-            self._reread_backoff = WEBUI_REREAD_BACKOFF
-            self._settings = fresh
+            fresh = await self._async_fetch_settings(after_refusal=True)
             if self._effective(fresh) == self._effective(settings):
                 raise first.error(" and its web UI offers no different login settings") from None
             _LOGGER.info(
