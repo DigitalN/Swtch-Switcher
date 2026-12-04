@@ -762,3 +762,51 @@ async def test_unparsable_web_ui_after_an_update_backs_off_instead_of_downloadin
     freezer.tick(60)
     await client.async_get_status()
     assert charger.webui_fetches == 4
+
+
+async def test_fresh_client_with_unparsable_web_ui_backs_off_with_protocol_errors(
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    charger.key_format = "none"
+
+    for _ in range(5):  # e.g. right after a Home Assistant restart
+        with pytest.raises(ChargerProtocolError, match="public key"):
+            await client.async_get_status()
+        freezer.tick(10)
+
+    assert charger.webui_fetches == 1
+    assert charger.asset_fetches <= 3  # one read of the page's scripts
+    assert charger.login_attempts == 0
+
+    charger.key_format = "blob"  # the page is fixed
+    freezer.tick(15)  # the 60 s backoff is over
+    status = await client.async_get_status()
+    assert status.connector_status == "Charging"
+    assert charger.webui_fetches == 2
+
+
+async def test_unparsable_update_reads_as_protocol_error_throughout_the_backoff(
+    client: ChargerClient, charger: FakeCharger, freezer: FrozenDateTimeFactory
+) -> None:
+    await client.async_get_status()
+    charger.rotate()
+    charger.key_format = "none"
+
+    errors: list[type[Exception]] = []
+    for _ in range(40):  # 20 minutes of 30-second polls: the backoff reaches its cap
+        with pytest.raises(ChargerError) as info:
+            await client.async_get_status()
+        errors.append(type(info.value))
+        freezer.tick(30)
+
+    assert set(errors) == {ChargerProtocolError}  # never "login refused"
+    # Re-reads at +0, +60, +180 (backoff 60, 120, 240 ...), not on every poll.
+    assert charger.webui_fetches < 1 + 6
+    attempts = charger.login_attempts
+    with pytest.raises(ChargerProtocolError):
+        await client.async_get_status()
+    assert charger.login_attempts == attempts  # no login attempt while backing off
+
+    charger.key_format = "blob"
+    freezer.tick(600)
+    await client.async_get_status()  # heals at the next due fetch
