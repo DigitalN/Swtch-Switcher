@@ -34,6 +34,5 @@ DEFAULT_TIMEOUT = 10  # seconds per HTTP request
 EVSE_ID = 1
 CONNECTOR_ID = 1
 
-# The connector variable the firmware's "Limit Current (A)" screen writes.
+# The component that holds the connector's current-limit variables (see api.py).
 CURRENT_LIMIT_COMPONENT = "ConnectorCtrlr"
-CURRENT_LIMIT_VARIABLE = "MaxCurrent"

@@ -13,10 +13,14 @@ Commands:
                variable list, the current limit, and a GetVariables read of a
                few plausible OCPP variables, to reveal what is still unknown.
                Paste its output back to the developers.
-  test-limit   Sets the current limit to --amps N (6..--ceiling), watches the
-               car's draw and the limit read-back, ALWAYS restores the original
-               limit (and checks it read back), and prints a verdict: HOLDS,
-               NOT APPLIED, REVERTED, NO EFFECT, SESSION ENDED or INCONCLUSIVE.
+  test-limit   Sets the current limit (the connector's RealCurrentLimit) to
+               --amps N (6..--ceiling), watches the car's draw, the setting's
+               read-back and the effective limit (MaxCurrent, which the
+               firmware derives as min(MaxHardCurrent, RealCurrentLimit)),
+               ALWAYS restores the original setting exactly (e.g. 48 A, even
+               above the ceiling) and checks it read back, and prints a
+               verdict: HOLDS, NOT APPLIED, REVERTED, NO EFFECT, SESSION ENDED
+               or INCONCLUSIVE, noting whether the effective limit followed.
   test-pause   The same with 0 A: does the draw go to ~0 with the session open?
   restore      Sets the current limit to --amps N. For manual recovery only.
 
@@ -105,7 +109,9 @@ SECRET_KEY = re.compile(r"pass|pwd|psk|secret|token|credential|cookie", re.IGNOR
 
 # OCPP device-model variables worth a look in discover (component, variable).
 PLAUSIBLE_VARIABLES: tuple[tuple[str, str], ...] = (
+    ("ConnectorCtrlr", "RealCurrentLimit"),
     ("ConnectorCtrlr", "MaxCurrent"),
+    ("ConnectorCtrlr", "MaxHardCurrent"),
     ("ConnectorCtrlr", "Enabled"),
     ("ConnectorCtrlr", "Available"),
     ("ConnectorCtrlr", "AvailabilityState"),
@@ -224,7 +230,8 @@ class Sample:
     occupied: bool | None
     current: float | None  # A drawn
     voltage: float | None
-    limit: float | None  # MaxCurrent read back
+    limit: float | None  # the setting read back (RealCurrentLimit)
+    effective: float | None = None  # the limit in effect read back (MaxCurrent)
 
 
 def _session_open(sample: Sample) -> bool:
@@ -235,7 +242,26 @@ def _session_open(sample: Sample) -> bool:
 
 
 def judge(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
-    """Decide what a test showed. target 0 is a pause test.
+    """Decide what a test showed (target 0 is a pause test), from the setting's
+    read-back and the draw; then note what the effective limit did."""
+    verdict, reason = _judge_setting(target, baseline, samples)
+    return verdict, reason + _effective_note(target, baseline, samples)
+
+
+def _effective_note(target: int, baseline: Sample, samples: Sequence[Sample]) -> str:
+    known = [s.effective for s in samples if s.effective is not None]
+    if not known:
+        return ""
+    last = known[-1]
+    if last == target:
+        return f"; effective limit followed ({target} A)"
+    if last == baseline.effective:
+        return f"; effective limit stayed {last:g} A"
+    return f"; effective limit went to {last:g} A"
+
+
+def _judge_setting(target: int, baseline: Sample, samples: Sequence[Sample]) -> tuple[Verdict, str]:
+    """judge() on the setting's read-back and the draw. target 0 is a pause test.
 
     baseline: the reading just before the limit was set; samples: the polls after.
     """
@@ -330,7 +356,7 @@ def _line(sample: Sample) -> str:
         f"{time.strftime('%H:%M:%S')}  +{sample.elapsed:5.1f}s  "
         f"status={sample.connector_status or '?'}  plugged={plugged}  "
         f"current={_fmt(sample.current, 'A')}  voltage={_fmt(sample.voltage, 'V')}  "
-        f"limit={_fmt(sample.limit, 'A')}"
+        f"setting={_fmt(sample.limit, 'A')}  effective={_fmt(sample.effective, 'A')}"
     )
 
 
@@ -344,6 +370,7 @@ async def _sample(client: ChargerApi, elapsed: float) -> Sample:
         current=status.current,
         voltage=status.voltage,
         limit=limit.amps,
+        effective=limit.effective_amps,
     )
 
 
@@ -490,19 +517,27 @@ async def run_override_test(
         out("Cannot read the current limit; refusing to change anything.")
         return None
     if not original.writable:
-        out("The charger reports MaxCurrent as ReadOnly; nothing to test.")
+        out(f"The charger reports {original.variable_name} as ReadOnly; nothing to test.")
         return None
     original_amps = round(original.amps)
     status = await client.async_get_status()
     baseline = Sample(
-        0.0, status.connector_status, status.occupied, status.current, status.voltage, original.amps
+        0.0,
+        status.connector_status,
+        status.occupied,
+        status.current,
+        status.voltage,
+        original.amps,
+        original.effective_amps,
     )
     out(f"Before: {_line(baseline)}")
 
+    name = original.variable_name
     action = "PAUSE charging (0 A)" if target == 0 else f"set the current limit to {target} A"
     prompt = (
-        f"This will {action} on the charger at {host} for {watch:g} s, then restore "
-        f"{original_amps} A. Type 'yes' to continue: "
+        f"This will {action} ({name}) on the charger at {host} for {watch:g} s, then "
+        f"restore {name} to {original_amps} A (limit in effect now: "
+        f"{_fmt(original.effective_amps, 'A')}). Type 'yes' to continue: "
     )
     if not yes:
         asked = confirm or (lambda text: input(text).strip().lower() == "yes")
@@ -516,7 +551,7 @@ async def run_override_test(
     try:
         with guard:
             try:
-                out(f"Setting the current limit to {target} A ...")
+                out(f"Setting {name} to {target} A ...")
                 await client.async_set_current_limit(target)
                 start = time.monotonic()
                 while (elapsed := time.monotonic() - start) < watch:
@@ -611,7 +646,7 @@ async def discover(client: ChargerApi, *, out: Out = safe_print) -> None:
     )
     await section("Status as the integration reads it", status)
     await section("Network as the integration reads it", network)
-    await section("Current limit (MaxCurrent)", limit)
+    await section("Current limit (RealCurrentLimit, effective MaxCurrent)", limit)
     out("\n== OCPP variables (ocpp/GetVariables, one at a time) ==")
     for component, variable in PLAUSIBLE_VARIABLES:
         try:

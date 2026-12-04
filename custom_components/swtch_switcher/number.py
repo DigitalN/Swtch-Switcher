@@ -45,11 +45,18 @@ class CurrentLimitNumber(SwtchEntity, NumberEntity):
 
     @property
     def native_value(self) -> float | None:
-        """The charger's current limit; while paused, the resume current."""
+        """The charger's current limit; while paused, the resume current.
+
+        Never above the hardware ceiling: the charger's limit can read higher
+        (48 A behind a 32 A DIP switch), but the car never gets more than the
+        ceiling, and the number must not show a value above its own maximum.
+        """
         limit = self.coordinator.current_limit
+        if limit is None:
+            return None
         if limit == 0:
             return float(self.coordinator.resume_current)
-        return limit
+        return min(limit, float(self.coordinator.current_ceiling))
 
     async def async_set_native_value(self, value: float) -> None:
         """Write the new limit; while paused, only change the resume current."""

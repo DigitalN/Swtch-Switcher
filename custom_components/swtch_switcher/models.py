@@ -58,10 +58,19 @@ class NetworkStatus:
 
 @dataclass(frozen=True, slots=True)
 class CurrentLimit:
-    """The connector's MaxCurrent variable, from POST /api/ListComponents."""
+    """The connector's current limit, from POST /api/ListComponents.
 
-    amps: float | None  # the limit in A; 0 means paused; None if absent/unparsable
-    attribute_type: str | None  # the variable's attrType, echoed back when setting it
-    writable: bool  # False when the variable's mutability is "ReadOnly"
-    # The name as the charger lists it (matched case-insensitively); written back as is.
-    variable_name: str = "MaxCurrent"
+    amps / attribute_type / writable / variable_name describe the settable
+    limit: RealCurrentLimit on the live firmware (or MaxCurrent on firmware
+    without it). effective_amps is MaxCurrent, the limit in effect, which the
+    firmware derives as min(MaxHardCurrent, RealCurrentLimit, ...);
+    hardware_ceiling is MaxHardCurrent, the DIP switch.
+    """
+
+    amps: float | None  # the settable limit in A; 0 means paused; None if unparsable
+    attribute_type: str | None  # its attrType, echoed back when setting it
+    writable: bool  # False when its mutability is "ReadOnly"
+    # Its name as the charger lists it (matched case-insensitively); written back as is.
+    variable_name: str = "RealCurrentLimit"
+    effective_amps: float | None = None  # MaxCurrent: the limit in effect
+    hardware_ceiling: float | None = None  # MaxHardCurrent: the DIP-switch ceiling

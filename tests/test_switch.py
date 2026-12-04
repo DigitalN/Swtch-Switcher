@@ -195,3 +195,16 @@ async def test_setting_the_limit_and_pausing_at_once_ends_paused_with_the_new_li
 
     assert charger.writes[-1] == 20
     assert charger.limit.amps == 20
+
+
+async def test_a_limit_above_the_ceiling_resumes_at_the_ceiling(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    charger.limit = CurrentLimit(amps=48.0, attribute_type="Actual", writable=True)
+    await setup_entry(hass, make_entry(options={"current_ceiling": 32}))
+
+    await pause(hass)
+    assert hass.states.get(CURRENT_LIMIT).state == "32.0"  # the resume current
+    await resume(hass)
+
+    assert charger.writes == [0, 32]

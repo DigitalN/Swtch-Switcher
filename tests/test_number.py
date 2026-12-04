@@ -146,3 +146,16 @@ async def test_a_failed_write_tells_the_owner_what_happened(
     assert raised.value.translation_key == key
     assert "charger" in str(raised.value)  # the translated message, not the key
     assert hass.states.get(CURRENT_LIMIT).state == "16.0"
+
+
+async def test_never_shows_more_than_the_hardware_ceiling(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    # The real charger's writable limit reads 48 A behind a 32 A DIP switch.
+    charger.limit = CurrentLimit(amps=48.0, attribute_type="Actual", writable=True)
+
+    await setup_entry(hass, make_entry(options={"current_ceiling": 32}))
+
+    state = hass.states.get(CURRENT_LIMIT)
+    assert state.state == "32.0"
+    assert state.attributes[ATTR_MAX] == 32
