@@ -30,7 +30,7 @@ from custom_components.swtch_switcher.models import (
     NetworkStatus,
 )
 
-SERIAL = "JTSE-EVL007-XXXXXX"
+SERIAL = "JTSE-EVL007-TEST01"
 HOST = "192.0.2.10"
 
 STATUS = ChargerStatus(

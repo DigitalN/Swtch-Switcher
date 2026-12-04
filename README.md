@@ -37,6 +37,16 @@ There is **no stop button yet**: the firmware has no known local call that ends
 a session. Automations (schedules, time-of-use, solar) are yours to build in
 Home Assistant on top of these entities.
 
+## Screenshots
+
+The charger's device page in Home Assistant, charging at a 6 A limit:
+
+<p>
+  <img src="docs/images/device-controls-and-sensors.png" alt="Controls (current limit slider, pause switch), sensors and diagnostics for the Swtch charger" width="386">
+  &nbsp;
+  <img src="docs/images/device-info.png" alt="Device info card: EVL007 by Joint Tech, firmware v1.3.57.1" width="384">
+</p>
+
 ## Install
 
 You need Home Assistant **2026.10 or newer** on the same network as the

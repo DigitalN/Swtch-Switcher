@@ -22,7 +22,7 @@ used here.
 
 ## The charger, as found
 
-- Model EVL007, firmware **v1.3.57.1**, serial JTSE-EVL007-XXXXXX.
+- Model EVL007, firmware **v1.3.57.1**.
 - Backend: `wss://entry.swtchenergy.com`, OCPP 1.6, `securityProfile` 0 — the
   Swtch link is TLS-encrypted (why a transparent relay is hard).
 - Runs the full Joint firmware with a local HTTP API on the LAN; Swtch sets a
