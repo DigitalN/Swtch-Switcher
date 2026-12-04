@@ -147,6 +147,7 @@ class FakeCharger:
       has_max_current (False removes it), max_current_name (the spelling
       listed), ignore_writes (answer Accepted but keep the old value),
       key_format (how the web UI writes the key: "blob", "ssh", "hex", "none"),
+      asset_chunk_delay / asset_stall (stream JS assets slowly / stall mid-way),
       fail_next_writes (answer the next N SetVariables with code 500 "busy"),
       extra_variables, ocpp_variables.
     - auth: username, password, token_lifetime, credentials_in_webui,
@@ -180,6 +181,10 @@ class FakeCharger:
         # How the web UI writes the public key: "blob" (base64 OpenSSH blob),
         # "ssh" ("ssh-ed25519 <blob>"), "hex" (64 hex digits) or "none".
         self.key_format = "blob"
+        # Slow Wi-Fi: send each JS asset in 10 chunks this many seconds apart, or
+        # stall this long after the first chunk.
+        self.asset_chunk_delay = 0.0
+        self.asset_stall = 0.0
         self.token_lifetime = 3600.0  # seconds until a token's JWT exp
         self.login_failure_http_status = 200  # HTTP status of a "bad password" reply
         self.clock_skew = 0.0  # seconds the charger's clock runs ahead of ours
@@ -421,7 +426,25 @@ class FakeCharger:
             text = f"async function Ln(){{await Tf({creds});location.reload()}}export{{Ln}};"
         else:
             raise web.HTTPNotFound()
-        return web.Response(text=text, content_type="application/javascript")
+        if not (self.asset_chunk_delay or self.asset_stall):
+            return web.Response(text=text, content_type="application/javascript")
+        return await self._stream(request, text.encode())
+
+    async def _stream(self, request: web.Request, body: bytes) -> web.StreamResponse:
+        """Send body in 10 chunks, slowly (asset_chunk_delay) or stalling (asset_stall)."""
+        response = web.StreamResponse(headers={"Content-Type": "application/javascript"})
+        response.content_length = len(body)
+        await response.prepare(request)
+        size = -(-len(body) // 10)
+        for index in range(0, len(body), size):
+            await response.write(body[index : index + size])
+            if self.asset_stall:
+                await asyncio.sleep(self.asset_stall)
+                break  # the transfer never completes
+            await asyncio.sleep(self.asset_chunk_delay)
+        else:
+            await response.write_eof()
+        return response
 
     # --- API: login ----------------------------------------------------------- #
 

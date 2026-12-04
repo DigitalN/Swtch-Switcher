@@ -810,3 +810,27 @@ async def test_unparsable_update_reads_as_protocol_error_throughout_the_backoff(
     charger.key_format = "blob"
     freezer.tick(600)
     await client.async_get_status()  # heals at the next due fetch
+
+
+async def test_slow_but_steady_web_ui_download_still_logs_in(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.asset_chunk_delay = 0.05  # each asset takes ~0.5 s, each read waits 0.05 s
+    client = ChargerClient(session, charger.host, timeout=0.3)
+
+    status = await client.async_get_status()
+
+    assert status.connector_status == "Charging"
+
+
+async def test_stalled_web_ui_script_backs_off_instead_of_refetching_every_poll(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.asset_stall = 0.5
+    client = ChargerClient(session, charger.host, timeout=0.2)
+
+    for _ in range(3):
+        with pytest.raises(ChargerProtocolError, match="script did not download"):
+            await client.async_get_status()
+
+    assert charger.webui_fetches == 1

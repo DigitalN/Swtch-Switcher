@@ -181,3 +181,19 @@ def test_hex_strings_far_from_the_iv_are_not_taken_for_the_key() -> None:
         webui.parse_login_settings(
             ["x" * 2000 + text[text.index("async") :], text[: text.index("async")]]
         )
+
+
+async def test_slow_but_steady_scripts_parse(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.asset_chunk_delay = 0.05  # ~0.5 s per script in total, 0.05 s between reads
+    settings = await webui.async_fetch_login_settings(session, charger.host, request_timeout=0.3)
+    assert settings.public_key == charger.keys.public_key_blob
+
+
+async def test_stalled_script_is_a_protocol_error_not_unreachable(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.asset_stall = 0.5
+    with pytest.raises(ChargerProtocolError, match="script did not download"):
+        await webui.async_fetch_login_settings(session, charger.host, request_timeout=0.2)
