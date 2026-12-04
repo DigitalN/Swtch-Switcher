@@ -627,3 +627,213 @@ def test_ceiling_guards_the_test_value_only() -> None:
     with pytest.raises(SystemExit):
         tool.parse_args(["--host", "h", "test-limit", "--amps", "21", "--ceiling", "20"])
     assert tool.parse_args(["--host", "h", "restore", "--amps", "48"]).amps == 48
+
+
+# --- test-floor ------------------------------------------------------------------------ #
+
+
+def step(amps: int, *draws: float, accepted: bool = True, **kwargs: Any) -> Any:
+    samples = [sample(d, amps, **kwargs) for d in draws]
+    return tool.FloorStep(amps=amps, accepted=accepted, samples=samples)
+
+
+@pytest.mark.parametrize(
+    ("floor_step", "expected"),
+    [
+        (step(8, 7.9, 8.1), "CHARGING"),
+        (step(6, 5.2), "CHARGING"),  # under the step still charges
+        (step(6, 7.4), "CHARGING"),  # within 1.5 A
+        (step(4, 10.0), "CHARGING ABOVE SETTING"),
+        (step(4, 3.0, 0.2, status="SuspendedEVSE"), "STOPPED"),
+        (step(4, 0.0, status="Available"), "SESSION ENDED"),
+        (step(4, 0.0, occupied=False), "SESSION ENDED"),
+        (step(4, accepted=False), "REJECTED"),
+        (step(4), "NO DATA"),
+    ],
+)
+def test_floor_step_verdicts(floor_step: Any, expected: str) -> None:
+    assert tool.floor_verdict(floor_step) == expected
+
+
+def test_floor_summary_names_the_lowest_step_that_charged() -> None:
+    steps = [
+        step(10, 10.1),
+        step(6, 6.0),
+        step(5, 0.0, status="SuspendedEVSE"),
+        step(4, accepted=False),
+    ]
+    text = "\n".join(tool.floor_summary(steps))
+    assert "Floor: lowest step that still charged = 6 A" in text
+    assert "REJECTED" in text
+    assert "STOPPED" in text
+
+
+def test_floor_summary_without_any_charging_step() -> None:
+    text = "\n".join(tool.floor_summary([step(5, 0.0, status="SuspendedEVSE")]))
+    assert "Floor: no step still charged" in text
+
+
+async def test_floor_end_to_end_finds_where_the_car_stops(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.stop_below = 6  # the car stops drawing under 6 A
+    lines: list[str] = []
+
+    result = await tool.run_floor_test(
+        _client(session, charger),
+        [10, 8, 6, 5, 4],
+        hold=0.03,
+        interval=0.01,
+        resume_watch=0.2,
+        out=lines.append,
+        yes=True,
+    )
+
+    assert [tool.floor_verdict(s) for s in result.steps] == [
+        "CHARGING",
+        "CHARGING",
+        "CHARGING",
+        "STOPPED",
+        "STOPPED",
+    ]
+    assert [w["attributeValue"] for w in charger.writes] == [10, 8, 6, 5, 4, 48]
+    assert charger.real_current_limit == 48
+    assert result.resumed is not None
+    text = "\n".join(lines)
+    assert "Floor: lowest step that still charged = 6 A" in text
+    assert "Car resumed after restore: yes" in text
+    assert tool.floor_exit_code(result) == 0
+
+
+async def test_floor_rejected_steps_are_recorded_without_a_hold(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.reject_below = 6
+    result = await tool.run_floor_test(
+        _client(session, charger),
+        [6, 5, 0],
+        hold=0.03,
+        interval=0.01,
+        resume_watch=0.2,
+        out=lambda _: None,
+        yes=True,
+    )
+    assert [tool.floor_verdict(s) for s in result.steps] == ["CHARGING", "REJECTED", "REJECTED"]
+    assert result.steps[1].samples == [] and result.steps[2].samples == []
+    assert charger.real_current_limit == 48
+
+
+async def test_floor_car_that_does_not_resume_exits_4(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    charger.stop_below = 6
+    charger.no_resume = True  # once stopped, the car stays stopped
+    lines: list[str] = []
+
+    result = await tool.run_floor_test(
+        _client(session, charger),
+        [8, 4],
+        hold=0.03,
+        interval=0.01,
+        resume_watch=0.05,
+        out=lines.append,
+        yes=True,
+    )
+
+    assert charger.real_current_limit == 48  # the restore itself worked
+    assert result.resumed is None
+    assert "NO — the car did not resume within 0.05s" in "\n".join(lines)
+    assert tool.floor_exit_code(result) == 4
+
+
+async def test_floor_restores_when_interrupted_mid_hold(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    polls = 0
+
+    async def interrupting_sleep(seconds: float) -> None:
+        nonlocal polls
+        polls += 1
+        if polls == 3:
+            raise KeyboardInterrupt
+        await asyncio.sleep(0)
+
+    lines: list[str] = []
+    with pytest.raises(KeyboardInterrupt):
+        await tool.run_floor_test(
+            _client(session, charger),
+            [10, 8, 6],
+            hold=10,
+            interval=0.01,
+            resume_watch=0.1,
+            out=lines.append,
+            yes=True,
+            sleep=interrupting_sleep,
+        )
+    assert charger.real_current_limit == 48
+    assert "Floor:" in "\n".join(lines)  # the partial table is still printed
+
+
+async def test_floor_declined_changes_nothing(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    result = await tool.run_floor_test(
+        _client(session, charger),
+        [6],
+        hold=1,
+        interval=0.1,
+        resume_watch=1,
+        out=lambda _: None,
+        confirm=lambda _: False,
+    )
+    assert result is None
+    assert charger.writes == []
+
+
+def test_floor_cli_allows_steps_below_the_j1772_minimum() -> None:
+    args = tool.parse_args(["--host", "h", "test-floor"])
+    assert args.steps == [10, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    assert (args.hold, args.interval, args.resume_watch) == (30, 5, 90)
+    assert tool.parse_args(["--host", "h", "test-floor", "--steps", "6, 3,0"]).steps == [6, 3, 0]
+
+
+@pytest.mark.parametrize("steps", ["33", "10,x", "", "-1"])
+def test_floor_cli_refuses_bad_steps(steps: str) -> None:
+    with pytest.raises(SystemExit):
+        tool.parse_args(["--host", "h", "test-floor", "--steps", steps])
+
+
+async def test_floor_cli_end_to_end_exit_code_4_when_the_car_does_not_resume(
+    charger: FakeCharger, tmp_path: Path
+) -> None:
+    charger.stop_below = 6
+    charger.no_resume = True
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(TOOL_PATH),
+        "--host",
+        charger.host,
+        "--timeout",
+        "5",
+        "--log-dir",
+        str(tmp_path),
+        "test-floor",
+        "--steps",
+        "8,4",
+        "--hold",
+        "0.1",
+        "--interval",
+        "0.02",
+        "--resume-watch",
+        "0.1",
+        "--yes",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        cwd=tmp_path,
+    )
+    output = await _finish(proc)
+
+    assert proc.returncode == 4, output
+    assert charger.real_current_limit == 48
+    assert "Floor: lowest step that still charged = 8 A" in output
+    assert "NO — the car did not resume" in output

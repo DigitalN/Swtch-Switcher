@@ -24,11 +24,11 @@ from .api import (
     ChargerUnreachable,
 )
 from .const import (
-    CONF_CURRENT_CEILING,
     CONF_SCAN_INTERVAL,
     DEFAULT_CURRENT_CEILING,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    HIGHEST_CURRENT_CEILING,
     MIN_CURRENT,
 )
 from .models import ChargerStatus, CurrentLimit, NetworkStatus
@@ -141,8 +141,16 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
 
     @property
     def current_ceiling(self) -> int:
-        """The DIP-switch hardware ceiling from the options, in A."""
-        return int(self.config_entry.options.get(CONF_CURRENT_CEILING, DEFAULT_CURRENT_CEILING))
+        """The DIP-switch hardware ceiling in A, as the charger last reported it.
+
+        Read from the charger's MaxHardCurrent on every poll, so moving the DIP
+        switch needs no reconfiguration; the default when the charger does not
+        report one (older firmware, or the limit unreadable).
+        """
+        limit = self.data.limit if self.data else None
+        if limit is None or limit.hardware_ceiling is None:
+            return DEFAULT_CURRENT_CEILING
+        return max(MIN_CURRENT, min(int(limit.hardware_ceiling), HIGHEST_CURRENT_CEILING))
 
     @property
     def resume_current(self) -> int:
