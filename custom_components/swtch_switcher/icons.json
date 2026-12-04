@@ -1,0 +1,59 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "charger_link": {
+        "default": "mdi:lan-disconnect",
+        "state": {
+          "on": "mdi:lan-connect"
+        }
+      },
+      "swtch_network": {
+        "default": "mdi:cloud-off-outline",
+        "state": {
+          "on": "mdi:cloud-check-outline"
+        }
+      },
+      "plugged_in": {
+        "default": "mdi:power-plug-off-outline",
+        "state": {
+          "on": "mdi:ev-plug-type1"
+        }
+      }
+    },
+    "number": {
+      "current_limit": {
+        "default": "mdi:current-ac"
+      }
+    },
+    "sensor": {
+      "charging_status": {
+        "default": "mdi:ev-station"
+      },
+      "session_energy": {
+        "default": "mdi:battery-charging"
+      },
+      "firmware": {
+        "default": "mdi:chip"
+      },
+      "charging_mode": {
+        "default": "mdi:cog-outline"
+      },
+      "link_status": {
+        "default": "mdi:lan-connect",
+        "state": {
+          "auth_failed": "mdi:account-lock-outline",
+          "unreachable": "mdi:lan-disconnect",
+          "api_error": "mdi:alert-circle-outline"
+        }
+      }
+    },
+    "switch": {
+      "pause": {
+        "default": "mdi:play-circle-outline",
+        "state": {
+          "on": "mdi:pause-circle"
+        }
+      }
+    }
+  }
+}

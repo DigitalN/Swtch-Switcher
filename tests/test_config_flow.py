@@ -1,0 +1,209 @@
+"""Config flow: adding a charger, reconfiguring its host, and options."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from homeassistant.config_entries import SOURCE_USER
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
+
+from custom_components.swtch_switcher.api import (
+    ChargerAuthError,
+    ChargerProtocolError,
+    ChargerUnreachable,
+)
+from custom_components.swtch_switcher.const import DOMAIN
+
+from .ha_helpers import HOST, SERIAL, FakeCharger, make_entry, patch_charger
+
+
+@pytest.fixture
+def charger() -> Iterator[FakeCharger]:
+    with patch_charger() as charger:
+        yield charger
+
+
+@pytest.fixture(autouse=True)
+def no_setup() -> Iterator[AsyncMock]:
+    """The flow is under test here, not setting the entry up."""
+    with patch("custom_components.swtch_switcher.async_setup_entry", return_value=True) as mock:
+        yield mock
+
+
+async def test_user_step_creates_entry_for_the_charger(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "user"
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"host": HOST})
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {"host": HOST}
+    assert result["result"].unique_id == SERIAL
+    # Blank credentials mean: use the factory account from the web UI.
+    args, kwargs = charger.constructed[-1]
+    assert HOST in args
+    assert kwargs.get("username") is None
+    assert kwargs.get("password") is None
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (ChargerUnreachable("timed out"), "cannot_connect"),
+        (ChargerAuthError("login refused"), "invalid_auth"),
+        (ChargerProtocolError("not JSON"), "unsupported"),
+        (RuntimeError("boom"), "unknown"),
+    ],
+)
+async def test_user_step_shows_why_the_charger_could_not_be_added(
+    hass: HomeAssistant, charger: FakeCharger, error: Exception, reason: str
+) -> None:
+    charger.error = error
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": HOST, "username": "owner", "password": "secret"}
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": reason}
+
+    # Fixing the problem and submitting again adds the charger.
+    charger.error = None
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": HOST, "username": "owner", "password": "secret"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {"host": HOST, "username": "owner", "password": "secret"}
+    _, kwargs = charger.constructed[-1]
+    assert kwargs["username"] == "owner"
+    assert kwargs["password"] == "secret"
+
+
+async def test_user_step_aborts_when_the_charger_is_already_added(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    make_entry(data={"host": "192.0.2.99"}).add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"host": HOST})
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
+
+
+async def test_user_step_refuses_a_charger_that_reports_no_serial(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    charger.update(serial_number=None)
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"host": HOST})
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "unsupported"}
+
+
+async def test_reconfigure_moves_the_charger_to_its_new_address(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    entry = make_entry(data={"host": HOST, "username": "owner", "password": "secret"})
+    entry.add_to_hass(hass)
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reconfigure"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "192.0.2.77"}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data == {"host": "192.0.2.77", "username": "owner", "password": "secret"}
+    args, kwargs = charger.constructed[-1]
+    assert "192.0.2.77" in args
+    assert kwargs["username"] == "owner"
+
+
+async def test_reconfigure_refuses_a_different_charger(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    entry = make_entry()
+    entry.add_to_hass(hass)
+    charger.update(serial_number="JTSE-EVL007-OTHER1")
+    result = await entry.start_reconfigure_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "192.0.2.77"}
+    )
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "wrong_charger"
+    assert entry.data == {"host": HOST}
+
+
+async def test_reconfigure_shows_why_the_new_address_failed(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    entry = make_entry()
+    entry.add_to_hass(hass)
+    charger.error = ChargerUnreachable("no route")
+    result = await entry.start_reconfigure_flow(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "192.0.2.77"}
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert entry.data == {"host": HOST}
+
+
+async def test_options_set_scan_interval_and_hardware_ceiling_and_reload(
+    hass: HomeAssistant, charger: FakeCharger, no_setup: AsyncMock
+) -> None:
+    entry = make_entry()
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert no_setup.call_count == 1
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.FORM
+    schema = result["data_schema"]
+    assert schema is not None
+    assert schema({}) == {"scan_interval": 30, "max_current": 32}
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"scan_interval": 60, "max_current": 24}
+    )
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {"scan_interval": 60, "max_current": 24}
+    assert no_setup.call_count == 2  # reloaded with the new options
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"scan_interval": 5, "max_current": 32},
+        {"scan_interval": 30, "max_current": 5},
+        {"scan_interval": 30, "max_current": 49},
+    ],
+)
+async def test_options_refuse_values_out_of_range(
+    hass: HomeAssistant, charger: FakeCharger, options: dict[str, int]
+) -> None:
+    entry = make_entry()
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+
+    with pytest.raises(InvalidData):
+        await hass.config_entries.options.async_configure(result["flow_id"], options)

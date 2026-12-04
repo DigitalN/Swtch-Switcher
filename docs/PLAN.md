@@ -33,23 +33,43 @@ used here.
 
 All same-origin `http://<charger-ip>/api/*`, authenticated with the firmware's
 built-in account over an encrypted request body (key and IV are served in the web
-UI's own JavaScript; re-read them when a login is rejected).
+UI's own JavaScript; re-read them when a login is rejected). The full
+reference, read from the firmware's own web UI code, is
+[protocol.md](protocol.md).
 
 - `GetChargingStationInfo` — status, connector state, current, voltage, meter.
-- `GetNetworkInfo` — backend URL, OCPP version, security profile, interfaces.
-- `SetChargingStationInfo` — carries **`maxCurrent`** (the current limit).
-- `SetChargingMode` — charging mode (candidate for pause/stop).
+- `GetNetworkInfo` — backend URL, OCPP version, security profile, whether the
+  Swtch link is online.
+- `ListComponents` + `ocpp/SetVariables` — read and set the connector's
+  **`MaxCurrent`** (the current limit). This is what the firmware's own
+  "Limit Current (A)" screen does. _(Corrected 2026-12-04: an earlier read
+  took `SetChargingStationInfo` for the current-limit call. It edits the
+  device's identity and charging mode instead, so we never send it.)_
+- `SetChargingMode` — switches between OCPP, local plug-and-charge and local
+  card. Leaving OCPP takes Swtch out of authorising sessions, so it is **not**
+  used for pause or stop.
 - `SetNetworkProfile` — can repoint the backend URL (the relay fallback).
 
 ## Home Assistant surface
 
 - **Sensors:** charging status, current, voltage, power, session + meter energy,
-  firmware.
-- **Number:** current limit (1 A…32 A).
-- **Switch:** pause / resume (session stays open).
-- **Button:** stop (ends the session).
-- **Health binary_sensor:** connection/login state (connected / auth-failed /
-  unreachable), for the owner to alert on.
+  firmware, charging mode.
+- **Number:** current limit (6 A…32 A; 6 A is the lowest current a J1772
+  charger can offer, and the top follows the DIP-switch ceiling, set in the
+  integration's options).
+- **Switch:** pause / resume (session stays open): sets the current limit to
+  0 A and restores the previous limit on resume. Unproven until the prototype's
+  `test-pause` runs.
+- **Button:** stop (ends the session) — **not built yet.** The firmware's local
+  API has no start, stop or availability call (see
+  [protocol.md](protocol.md#pause-and-stop)); the prototype's `discover` lists
+  the connector's variables to find one.
+- **Health:** a "charger link" connectivity binary_sensor and a "link status"
+  sensor (connected / auth_failed / unreachable / api_error), always available,
+  for the owner to alert on. `api_error` means the charger answered in a shape
+  we don't recognise — what a Swtch firmware change looks like.
+- **Also:** a "Swtch network" connectivity binary_sensor (the charger's own link
+  to Swtch, which is what keeps rewards paying) and a "plugged in" binary_sensor.
 
 ## The one unproven assumption
 
@@ -72,13 +92,19 @@ at a chosen moment.
 3. Monitoring sensors + the health entity.
 4. Package for HACS; document install.
 
+_Status, 2026-12-04:_ the prototype tool (`tools/prototype_override.py`) and
+the integration (steps 2–4) are built and tested against a fake charger. The
+go/no-go still stands: the current limit and pause are unproven on the real
+charger until the owner runs the prototype's `test-limit` and `test-pause`.
+
 ## Open risks
 
 - Swtch pushes firmware without notice; it can change the login key (re-read it)
   and could change or lock the local API.
 - Swtch may re-assert its own OCPP charging profile; the prototype tells us
   whether local settings win, lose, or need re-sending.
-- The exact firmware calls for pause vs stop are not yet known.
+- The exact firmware calls for pause vs stop are not yet known. Pause is built
+  as a 0 A current limit; stop has no known local call.
 - The charger's reported status may lag reality; confirm against live behaviour.
 
 ## Out of scope

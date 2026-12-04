@@ -1,0 +1,148 @@
+"""The current-limit number."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+from homeassistant.components.number import (
+    ATTR_MAX,
+    ATTR_MIN,
+    ATTR_STEP,
+    ATTR_VALUE,
+    SERVICE_SET_VALUE,
+)
+from homeassistant.components.number import (
+    DOMAIN as NUMBER_DOMAIN,
+)
+from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    ATTR_UNIT_OF_MEASUREMENT,
+    SERVICE_TURN_OFF,
+    SERVICE_TURN_ON,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.swtch_switcher.api import (
+    ChargerAuthError,
+    ChargerCommandRejected,
+    ChargerProtocolError,
+    ChargerUnreachable,
+)
+from custom_components.swtch_switcher.models import CurrentLimit
+
+from .ha_helpers import HOST, FakeCharger, make_entry, patch_charger, setup_entry
+
+CURRENT_LIMIT = "number.swtch_charger_current_limit"
+PAUSE = "switch.swtch_charger_pause"
+
+
+@pytest.fixture
+def charger() -> Iterator[FakeCharger]:
+    with patch_charger() as charger:
+        yield charger
+
+
+async def set_limit(hass: HomeAssistant, amps: float) -> None:
+    await hass.services.async_call(
+        NUMBER_DOMAIN,
+        SERVICE_SET_VALUE,
+        {ATTR_ENTITY_ID: CURRENT_LIMIT, ATTR_VALUE: amps},
+        blocking=True,
+    )
+
+
+async def test_shows_and_sets_the_chargers_current_limit(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    await setup_entry(hass, make_entry(options={"max_current": 24}))
+
+    state = hass.states.get(CURRENT_LIMIT)
+    assert state.state == "16.0"
+    assert state.attributes[ATTR_MIN] == 6
+    assert state.attributes[ATTR_MAX] == 24
+    assert state.attributes[ATTR_STEP] == 1
+    assert state.attributes[ATTR_UNIT_OF_MEASUREMENT] == "A"
+
+    await set_limit(hass, 20)
+
+    assert charger.writes == [20]
+    assert hass.states.get(CURRENT_LIMIT).state == "20.0"
+
+
+@pytest.mark.parametrize(
+    "limit",
+    [
+        CurrentLimit(amps=None, attribute_type="Actual", writable=True),
+        CurrentLimit(amps=16.0, attribute_type="Actual", writable=False),
+    ],
+)
+async def test_unavailable_when_the_limit_is_unknown_or_read_only(
+    hass: HomeAssistant, charger: FakeCharger, limit: CurrentLimit
+) -> None:
+    charger.limit = limit
+
+    await setup_entry(hass)
+
+    assert hass.states.get(CURRENT_LIMIT).state == STATE_UNAVAILABLE
+
+
+async def test_while_paused_it_sets_the_resume_current_without_unpausing(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    await setup_entry(hass)
+    await hass.services.async_call(
+        SWITCH_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: PAUSE}, blocking=True
+    )
+    assert hass.states.get(CURRENT_LIMIT).state == "16.0"  # the resume current
+
+    await set_limit(hass, 10)
+
+    assert charger.writes == [0]  # nothing written: still paused
+    assert hass.states.get(PAUSE).state == STATE_ON
+    assert hass.states.get(CURRENT_LIMIT).state == "10.0"
+
+    await hass.services.async_call(
+        SWITCH_DOMAIN, SERVICE_TURN_OFF, {ATTR_ENTITY_ID: PAUSE}, blocking=True
+    )
+
+    assert charger.writes == [0, 10]
+    assert hass.states.get(CURRENT_LIMIT).state == "10.0"
+
+
+async def test_cannot_connect_message_names_the_chargers_address(
+    hass: HomeAssistant, charger: FakeCharger
+) -> None:
+    await setup_entry(hass)
+    charger.write_error = ChargerUnreachable("timed out")
+
+    with pytest.raises(HomeAssistantError, match=HOST):
+        await set_limit(hass, 20)
+
+
+@pytest.mark.parametrize(
+    ("error", "key"),
+    [
+        (ChargerCommandRejected("Rejected"), "command_rejected"),
+        (ChargerUnreachable("timed out"), "cannot_connect"),
+        (ChargerAuthError("login refused"), "invalid_auth"),
+        (ChargerProtocolError("not JSON"), "unsupported"),
+    ],
+)
+async def test_a_failed_write_tells_the_owner_what_happened(
+    hass: HomeAssistant, charger: FakeCharger, error: Exception, key: str
+) -> None:
+    await setup_entry(hass)
+    charger.write_error = error
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await set_limit(hass, 20)
+
+    assert raised.value.translation_domain == "swtch_switcher"
+    assert raised.value.translation_key == key
+    assert "charger" in str(raised.value)  # the translated message, not the key
+    assert hass.states.get(CURRENT_LIMIT).state == "16.0"
