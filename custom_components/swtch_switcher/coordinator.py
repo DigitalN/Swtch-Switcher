@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
@@ -156,18 +157,20 @@ class SwtchCoordinator(DataUpdateCoordinator[SwtchData]):
 
         Read from the charger's MaxHardCurrent on every poll, so moving the DIP
         switch needs no reconfiguration; the default when the charger does not
-        report one (older firmware, or the limit unreadable).
+        report a usable one (older firmware, the limit unreadable, or a value
+        below MIN_CURRENT such as 0 while the charger boots).
         """
         limit = self.data.limit if self.data else None
-        if limit is None or limit.hardware_ceiling is None:
+        reported = limit.hardware_ceiling if limit else None
+        if reported is None or not math.isfinite(reported) or reported < MIN_CURRENT:
             return DEFAULT_CURRENT_CEILING
-        return max(MIN_CURRENT, min(int(limit.hardware_ceiling), HIGHEST_CURRENT_CEILING))
+        return min(int(reported), HIGHEST_CURRENT_CEILING)
 
     @property
     def resume_current(self) -> int:
         """The limit charging resumes at after a pause, in A.
 
-        The last nonzero limit read from or written to the charger (the
+        The last limit of MIN_CURRENT or more read from or written to the charger (the
         hardware ceiling if none was ever seen), kept within what a car can
         take and the ceiling, which the owner may have lowered since.
         """

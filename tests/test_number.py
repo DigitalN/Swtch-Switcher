@@ -190,7 +190,11 @@ async def test_the_maximum_follows_the_chargers_dip_switch(
     [
         (None, 32),  # older firmware without MaxHardCurrent: the default
         (80.0, 48),  # never above the EVL007's highest DIP setting
-        (3.0, 6),  # never below what a car can take
+        # Below what a car can take, e.g. 0 while the charger boots: not a real
+        # ceiling, so the default rather than a made-up 6 A.
+        (3.0, 32),
+        (0.0, 32),
+        (float("nan"), 32),  # unparsable
     ],
 )
 async def test_the_maximum_when_the_charger_reports_no_usable_ceiling(

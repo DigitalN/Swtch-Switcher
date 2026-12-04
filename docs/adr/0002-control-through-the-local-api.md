@@ -65,3 +65,11 @@ through `ocpp/SetVariables`, not a field of `SetChargingStationInfo`, which
 edits the device's identity. `SetChargingMode` switches between OCPP and local
 authorisation; leaving OCPP takes Swtch out of authorising sessions, so the
 controller never changes the charging mode. Neither call is used.
+
+## Note, 2026-12-04 (assumption proven, fact corrected again)
+
+On the live charger `MaxCurrent` turned out to be read-only: it mirrors the
+DIP-switch ceiling. The settable limit is the connector's `RealCurrentLimit`.
+Writes of 12 A and 24 A took the car to those currents within seconds and held
+while Swtch drove the charger, confirmed by the home inverter's load power. The
+assumption this decision rested on holds; the decision stands.

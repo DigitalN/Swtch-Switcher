@@ -150,7 +150,8 @@ class FakeCharger:
       max_soft_current (48), and MaxCurrent, read-only, which mirrors
       MaxHardCurrent (live: it does not follow the setting). Knobs: limit_mutability
       ("ReadOnly" makes RealCurrentLimit unwritable), limit_attr_type,
-      limit_name (the spelling listed), has_real_current_limit (False: older
+      limit_name (the spelling listed), has_max_hard_current (False: not
+      listed), has_real_current_limit (False: older
       firmware where MaxCurrent itself is the limit, worth legacy_max_current,
       writable per max_current_mutability), has_max_current, ceiling (highest
       value accepted, 48), accept_zero. max_current is an alias of whichever
@@ -179,7 +180,8 @@ class FakeCharger:
       (setVariableData items received, decrypted), requests (every
       "METHOD /path"), violations (requests outside ALLOWED_API_REQUESTS and
       SetVariables items other than ConnectorCtrlr/RealCurrentLimit on EVSE 1,
-      connector 1; assert it stays empty).
+      connector 1, or MaxCurrent when has_real_current_limit is False; assert
+      it stays empty).
     """
 
     def __init__(
@@ -236,6 +238,7 @@ class FakeCharger:
         self.limit_mutability = "ReadWrite"
         self.limit_attr_type: str | None = "Actual"
         self.max_hard_current: float = 32  # MaxHardCurrent: the DIP switch
+        self.has_max_hard_current = True  # False: the variable is not listed
         self.max_soft_current: float = 48  # MaxSoftCurrent
         self.has_max_current = True
         self.max_current_mutability = "ReadOnly"  # MaxCurrent's own mutability
@@ -626,9 +629,10 @@ class FakeCharger:
         def variable(name: str, value: Any, mutability: str) -> dict[str, Any]:
             return {"name": name, "value": value, "mutability": mutability, "attrType": "Actual"}
 
-        variables = [
-            variable("ConnectorType", "J1772", "ReadWrite"),
-            variable("MaxHardCurrent", f"{self.max_hard_current:g}", "ReadOnly"),
+        variables = [variable("ConnectorType", "J1772", "ReadWrite")]
+        if self.has_max_hard_current:
+            variables.append(variable("MaxHardCurrent", f"{self.max_hard_current:g}", "ReadOnly"))
+        variables += [
             variable("QRCodeURL", "", "ReadWrite"),
             variable("EVSEID", "", "ReadWrite"),
         ]
@@ -649,10 +653,9 @@ class FakeCharger:
 
     def _connector_value(self, name: str) -> float | None:
         """A ConnectorCtrlr variable's value for GetVariables (name case-insensitive)."""
-        values: dict[str, float] = {
-            "maxhardcurrent": self.max_hard_current,
-            "maxsoftcurrent": self.max_soft_current,
-        }
+        values: dict[str, float] = {"maxsoftcurrent": self.max_soft_current}
+        if self.has_max_hard_current:
+            values["maxhardcurrent"] = self.max_hard_current
         if self.has_real_current_limit:
             values["realcurrentlimit"] = self.real_current_limit
         if self.has_max_current:
@@ -751,8 +754,13 @@ class FakeCharger:
             )
         return web.json_response(_envelope(200, "success", {"setVariableResult": results}))
 
+    @property
+    def _settable_name(self) -> str:
+        return "realcurrentlimit" if self.has_real_current_limit else "maxcurrent"
+
     def _check_item(self, item: Any) -> None:
-        """Record a violation for any write other than the connector's RealCurrentLimit."""
+        """Record a violation for any write other than the connector's RealCurrentLimit
+        (or MaxCurrent, the permitted fallback, when there is no RealCurrentLimit)."""
         component = item.get("component") if isinstance(item, dict) else None
         variable = item.get("variable") if isinstance(item, dict) else None
         if (
@@ -760,7 +768,7 @@ class FakeCharger:
             or component.get("name") != "ConnectorCtrlr"
             or component.get("evse") != {"id": 1, "connectorId": 1}
             or not isinstance(variable, dict)
-            or str(variable.get("name")).lower() != "realcurrentlimit"
+            or str(variable.get("name")).lower() != self._settable_name
         ):
             self.violations.append(f"SetVariables item {json.dumps(item)}")
 

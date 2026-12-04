@@ -105,8 +105,10 @@ Responses are **not** encrypted.
   ```
 
   [L] Numbers arrive as strings. `availablity` is the firmware's spelling
-  (the web UI reads it too [F]). The only status value seen so far is
-  `"Charging"`; other values are **Unknown** (the UI has no list of them). No
+  (the web UI reads it too [F]). Status values seen live: `Charging`,
+  `SuspendedEVSE` (the charger has stopped offering current, e.g. a limit
+  below 6 A) and `SuspendedEV` (offering current, the car not yet taking it);
+  others are **Unknown** (the UI has no list of them). No
   power or session-energy field exists: power is `voltage × current` (single
   phase) and session energy must be derived from `Meter`.
 
@@ -116,10 +118,11 @@ Responses are **not** encrypted.
     against the kWh the Swtch app shows.
   - [R] A `Meter` reading of 0 is a firmware glitch, not a reset; the client
     treats it as "no reading".
-  - `isOccupied` is read as "a car is plugged in" — **Inference**. [L] It was
-    true while a car was plugged in and charging; [F] the web UI only uses it
-    to refuse a firmware update or factory reset with "Charging in progress".
-    It may mean "charging" instead; the prototype's pause test shows which.
+  - `isOccupied` is read as "a car is plugged in". [L] It stayed true through
+    minutes of `SuspendedEVSE` with no current flowing, so it does not mean
+    "charging"; [F] the web UI only uses it to refuse a firmware update or
+    factory reset with "Charging in progress". That it turns false on unplug
+    is **Inference** (not yet seen).
 - `GET /api/GetNetworkInfo` [F: endpoint; L: reply] → `data.info.profile` =
   `{"ocppCsmsUrl": "wss://entry.swtchenergy.com", "ocppVersion": "OCPP16",
   "securityProfile": 0, "isOcppOnline": true}`, plus `wifi` (which includes
@@ -205,8 +208,8 @@ Responses are **not** encrypted.
   (**Inference** for this firmware); the client follows it. This is
   what the firmware's own "Connector → Limit Current (A)" screen sends; it is
   **not** `SetChargingStationInfo`. The screen sends every writable connector
-  variable in one batch; the client sends only `RealCurrentLimit`. Whether the
-  charger accepts a batch of one is **Unknown** until the prototype runs.
+  variable in one batch; the client sends only `RealCurrentLimit`, and the
+  charger accepts that batch of one [L].
 - `POST /api/SetChargingStationInfo` with `{"csInfo": {...whole csInfo...}}`
   edits the device identity (name, vendor, model, serial) and charging mode.
   **Do not use**: it rewrites identity fields Swtch relies on.
