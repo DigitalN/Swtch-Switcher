@@ -34,6 +34,9 @@ _LOGGER = logging.getLogger(__name__)
 TOKEN_RENEW_MARGIN = 300.0  # seconds
 # While logins keep being refused, re-read the web UI at most this often.
 WEBUI_REREAD_INTERVAL = 600.0  # seconds
+# After a re-read that reached the charger but failed (HTTP error, no key found):
+# wait this long before the next, doubling each time up to WEBUI_REREAD_INTERVAL.
+WEBUI_REREAD_BACKOFF = 60.0  # seconds
 # The read-only GET endpoints async_get_raw may read.
 RAW_READ_ENDPOINTS = ("GetChargingStationInfo", "GetNetworkInfo")
 # The cookie the web UI sends the token in (alongside the Bearer header).
@@ -109,7 +112,8 @@ class ChargerClient:
         self._renew_at = 0.0  # time.time() after which the token is renewed first
         self._login_lock = asyncio.Lock()
         self._limit: CurrentLimit | None = None  # the last MaxCurrent read
-        self._last_reread: float | None = None  # time.monotonic() of the last re-read
+        self._reread_not_before = 0.0  # time.monotonic() before which no re-read is made
+        self._reread_backoff = WEBUI_REREAD_BACKOFF
 
     @property
     def host(self) -> str:
@@ -390,23 +394,29 @@ class ChargerClient:
         except _LoginRejected as first:
             if fetched_now:
                 raise first.error() from None
-            now = time.monotonic()
-            if self._last_reread is not None and now - self._last_reread < WEBUI_REREAD_INTERVAL:
+            wait = self._reread_not_before - time.monotonic()
+            if wait > 0:
                 raise first.error(
-                    "; the web UI was re-read less than "
-                    f"{WEBUI_REREAD_INTERVAL / 60:g} minutes ago, so not re-reading it yet"
+                    f"; not re-reading the web UI again for another {wait:.0f} s"
                 ) from None
             _LOGGER.debug(
                 "Login to the charger at %s rejected (%s); re-reading its web UI",
                 self._host,
                 first.reason,
             )
-            fresh = await webui.async_fetch_login_settings(
-                self._session, self._host, request_timeout=self._timeout
-            )
-            # Only a re-read that worked arms the throttle: right after a firmware
-            # update the page may fail for a while, and healing must not wait 10 min.
-            self._last_reread = time.monotonic()
+            try:
+                fresh = await webui.async_fetch_login_settings(
+                    self._session, self._host, request_timeout=self._timeout
+                )
+            except ChargerProtocolError:
+                # The charger answered but the page was not usable (e.g. 503 while a
+                # firmware update settles, or a key we cannot parse): retry soon, but
+                # back off so a broken page is not downloaded on every poll.
+                self._reread_not_before = time.monotonic() + self._reread_backoff
+                self._reread_backoff = min(self._reread_backoff * 2, WEBUI_REREAD_INTERVAL)
+                raise
+            self._reread_not_before = time.monotonic() + WEBUI_REREAD_INTERVAL
+            self._reread_backoff = WEBUI_REREAD_BACKOFF
             self._settings = fresh
             if self._effective(fresh) == self._effective(settings):
                 raise first.error(" and its web UI offers no different login settings") from None

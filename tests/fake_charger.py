@@ -146,6 +146,7 @@ class FakeCharger:
       max_current_mutability ("ReadOnly" makes it unwritable),
       has_max_current (False removes it), max_current_name (the spelling
       listed), ignore_writes (answer Accepted but keep the old value),
+      key_format (how the web UI writes the key: "blob", "ssh", "hex", "none"),
       fail_next_writes (answer the next N SetVariables with code 500 "busy"),
       extra_variables, ocpp_variables.
     - auth: username, password, token_lifetime, credentials_in_webui,
@@ -176,6 +177,9 @@ class FakeCharger:
         self.username = username
         self.password = password
         self.credentials_in_webui = True  # False: the JS carries no factory account
+        # How the web UI writes the public key: "blob" (base64 OpenSSH blob),
+        # "ssh" ("ssh-ed25519 <blob>"), "hex" (64 hex digits) or "none".
+        self.key_format = "blob"
         self.token_lifetime = 3600.0  # seconds until a token's JWT exp
         self.login_failure_http_status = 200  # HTTP status of a "bad password" reply
         self.clock_skew = 0.0  # seconds the charger's clock runs ahead of ours
@@ -382,6 +386,16 @@ class FakeCharger:
         )
         return web.Response(text=html, content_type="text/html")
 
+    def _key_literal(self) -> str:
+        """The JS argument the web UI passes to its key parser, per key_format."""
+        if self.key_format == "ssh":
+            return f'"ssh-ed25519 {self.keys.public_key_blob} evse@joint"'
+        if self.key_format == "hex":
+            return f'"{self.keys.public_raw.hex()}"'
+        if self.key_format == "none":
+            return "window.__key"
+        return f'"{self.keys.public_key_blob}"'
+
     async def _asset(self, request: web.Request) -> web.Response:
         name = request.match_info["name"]
         self.asset_fetches += 1
@@ -392,7 +406,7 @@ class FakeCharger:
                 'const Xs=reactive({username:"",password:""});'
                 f'const t="{self.iv.decode()}";if(16!==wf.encode(t).length)'
                 'throw new Error("Encrypt salt must be exactly 16 bytes (AES IV)");'
-                f'const n=_f("{self.keys.public_key_blob}");'
+                f"const n=_f({self._key_literal()});"
                 f'const Login=()=>import("./login-{tag}.js");'
             )
         elif name == f"vendor-{tag}.js":

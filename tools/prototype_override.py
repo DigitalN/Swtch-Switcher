@@ -24,9 +24,10 @@ Once the test value has been sent, Ctrl-C, SIGTERM, SIGHUP and SIGQUIT all
 stop the test and restore the original limit; further signals during the
 restore are ignored ("still restoring, please wait"). If the restore fails, a
 RESTORE FAILED banner says how to put the limit back by hand, and the exit
-code is 3. Every line is also appended to prototype-<timestamp>.log in the
-current directory (or --log-dir), and a lost terminal (SSH drop) never stops
-the restore.
+code is 3. The restore keeps retrying (2, 4, 8 ... 30 s apart) for about five
+minutes, printing "still trying to restore (attempt N)". Every line is also
+appended to prototype-<timestamp>.log in the current directory (or --log-dir),
+and a lost terminal (SSH drop) never stops the restore.
 
 The tool only ever calls the client's read methods and
 async_set_current_limit (the ChargerApi protocol below lists exactly those;
@@ -90,8 +91,11 @@ DEFAULT_CURRENT_CEILING: int = _const.DEFAULT_CURRENT_CEILING
 HIGHEST_CURRENT_CEILING: int = _const.HIGHEST_CURRENT_CEILING
 DRAWING_THRESHOLD = 1.0  # A: below this the car is not charging
 DROP_TOLERANCE = 0.5  # A: draw <= target + this counts as "dropped to the target"
-RESTORE_ATTEMPTS = 3
-RESTORE_RETRY_DELAY = 2.0  # seconds
+# The restore retries with waits of 2, 4, 8 ... s (at most 30 s each) for about
+# five minutes, so a long Wi-Fi blip does not leave the charger at the test value.
+RESTORE_WINDOW = 300.0  # seconds
+RESTORE_FIRST_DELAY = 2.0  # seconds
+RESTORE_MAX_DELAY = 30.0  # seconds
 # Connector states that mean no session is running (lower-cased).
 IDLE_STATUSES = frozenset({"available", "idle", "finishing", "unavailable", "faulted"})
 # Signals that, once the test value is sent, stop the test and restore.
@@ -356,11 +360,25 @@ def _banner(out: Out, amps: int, host: str) -> None:
         out(text)
 
 
-async def _restore(client: ChargerApi, amps: int, out: Out, sleep: Sleep, host: str) -> None:
-    """Write the original limit back and check it reads back; banner on any failure."""
+async def _restore(
+    client: ChargerApi,
+    amps: int,
+    out: Out,
+    sleep: Sleep,
+    host: str,
+    window: float = RESTORE_WINDOW,
+) -> None:
+    """Write the original limit back and check it reads back; banner on any failure.
+
+    Retries with a doubling wait (capped at RESTORE_MAX_DELAY) until about
+    `window` seconds have passed, counting both the waits and the wall clock.
+    """
     try:
-        problem = "no attempt made"
-        for attempt in range(1, RESTORE_ATTEMPTS + 1):
+        started = time.monotonic()
+        waited = 0.0
+        delay = RESTORE_FIRST_DELAY
+        attempt = 1
+        while True:
             try:
                 await client.async_set_current_limit(amps)
                 read_back = (await client.async_get_current_limit()).amps
@@ -371,10 +389,20 @@ async def _restore(client: ChargerApi, amps: int, out: Out, sleep: Sleep, host: 
                     out(f"Restored the current limit to {amps} A (read back: {amps} A).")
                     return
                 problem = f"the limit read back as {_fmt(read_back, 'A')}, not {amps} A"
-            out(f"Restore attempt {attempt}/{RESTORE_ATTEMPTS} failed: {problem}")
-            if attempt < RESTORE_ATTEMPTS:
-                await sleep(RESTORE_RETRY_DELAY)
-        raise RestoreFailed(f"could not restore the current limit to {amps} A: {problem}")
+            spent = max(waited, time.monotonic() - started)
+            if spent + delay > window:
+                out(f"Restore attempt {attempt} failed: {problem}")
+                raise RestoreFailed(
+                    f"could not restore the current limit to {amps} A in {spent:.0f} s: {problem}"
+                )
+            out(
+                f"Restore attempt {attempt} failed: {problem}; still trying to restore "
+                f"(attempt {attempt + 1}) in {delay:g} s"
+            )
+            await sleep(delay)
+            waited += delay
+            delay = min(delay * 2, RESTORE_MAX_DELAY)
+            attempt += 1
     except BaseException:
         _banner(out, amps, host)
         raise
@@ -448,6 +476,7 @@ async def run_override_test(
     confirm: Confirm | None = None,
     sleep: Sleep = asyncio.sleep,
     host: str = "<charger-ip>",
+    restore_window: float = RESTORE_WINDOW,
 ) -> Verdict | None:
     """Set the limit to target (0 = pause), watch, restore, and judge.
 
@@ -507,7 +536,7 @@ async def run_override_test(
             finally:
                 # A task of its own, so a cancellation of this one cannot stop it.
                 restore = asyncio.ensure_future(
-                    _captured(_restore(client, original_amps, out, sleep, host))
+                    _captured(_restore(client, original_amps, out, sleep, host, restore_window))
                 )
                 try:
                     try:

@@ -289,6 +289,7 @@ async def test_restore_whose_read_back_does_not_match_is_a_failed_restore(
             out=lines.append,
             yes=True,
             sleep=sleep,
+            restore_window=10,  # 3 attempts: waits of 2 + 4 s, then 8 s would pass 10 s
         )
     text = "\n".join(lines)
     assert "read back as 16 A, not 32 A" in text
@@ -527,6 +528,69 @@ async def test_dropped_terminal_then_sighup_still_restores_and_logs(
     assert charger.max_current == 32
     assert proc.returncode == 128 + signal.SIGHUP
     text = _read_log(tmp_path)
-    assert "Restore attempt 1/3 failed" in text
+    assert "Restore attempt 1 failed" in text
+    assert "still trying to restore (attempt 2)" in text
     assert "Restored the current limit to 32 A" in text
     assert "verdict" in text.lower()
+
+
+async def test_restore_keeps_trying_through_a_long_blip(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    lines: list[str] = []
+    waits: list[float] = []
+    polled = False
+
+    async def sleep(seconds: float) -> None:
+        nonlocal polled
+        if not polled:
+            polled = True
+            charger.fail_next_writes = 6  # the next 6 writes fail: a blip of a minute or more
+        elif seconds >= 1:  # restore waits; polling waits are at most --interval
+            waits.append(seconds)
+
+    verdict = await tool.run_override_test(
+        _client(session, charger),
+        0,
+        watch=0.02,
+        interval=0.05,
+        out=lines.append,
+        yes=True,
+        sleep=sleep,
+    )
+
+    assert verdict is not None
+    assert charger.max_current == 32
+    text = "\n".join(lines)
+    assert "still trying to restore (attempt 7)" in text
+    assert "RESTORE FAILED" not in text
+    assert waits == [2, 4, 8, 16, 30, 30]
+
+
+async def test_restore_gives_up_after_its_window(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    lines: list[str] = []
+    waits: list[float] = []
+    polled = False
+
+    async def sleep(seconds: float) -> None:
+        nonlocal polled
+        if not polled:
+            polled = True
+            charger.fail_next_writes = 1000
+        elif seconds >= 1:  # restore waits; polling waits are at most --interval
+            waits.append(seconds)
+
+    with pytest.raises(tool.RestoreFailed):
+        await tool.run_override_test(
+            _client(session, charger),
+            0,
+            watch=0.02,
+            interval=0.05,
+            out=lines.append,
+            yes=True,
+            sleep=sleep,
+        )
+    assert 280 <= sum(waits) <= 300  # about five minutes of waiting, never more
+    assert "RESTORE FAILED" in "\n".join(lines)

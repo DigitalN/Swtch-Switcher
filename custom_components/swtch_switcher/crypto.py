@@ -56,6 +56,32 @@ def ed25519_key_from_ssh_blob(blob: str) -> bytes:
     return fields[1]
 
 
+_D = -121665 * pow(121666, -1, _P) % _P  # the Ed25519 curve constant d
+
+
+def is_ed25519_public_key(raw: bytes) -> bool:
+    """True if 32 bytes decode to a point on the Ed25519 curve."""
+    if len(raw) != 32:
+        return False
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    sign = raw[31] >> 7
+    if y >= _P:
+        return False
+    y2 = y * y % _P
+    x2 = (y2 - 1) * pow(_D * y2 + 1, -1, _P) % _P
+    if x2 == 0:
+        return sign == 0
+    return pow(x2, (_P - 1) // 2, _P) == 1  # x^2 must be a square mod p
+
+
+def ssh_blob_from_ed25519_key(raw: bytes) -> str:
+    """The base64 OpenSSH ssh-ed25519 blob for a raw 32-byte Ed25519 public key."""
+    if len(raw) != 32:
+        raise ValueError("Ed25519 public key must be 32 bytes")
+    wire = struct.pack(">I", len(_SSH_KEY_TYPE)) + _SSH_KEY_TYPE + struct.pack(">I", 32) + raw
+    return base64.b64encode(wire).decode("ascii")
+
+
 def ed25519_public_to_x25519(ed_public: bytes) -> bytes:
     """Map a 32-byte Ed25519 public key to its X25519 (Montgomery u) form.
 
