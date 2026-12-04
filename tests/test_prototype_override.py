@@ -640,7 +640,7 @@ async def test_restore_gives_up_after_its_window(
 
 
 def test_verdict_rests_on_the_draw_not_on_max_current() -> None:
-    # Live v1.3.57.1: MaxCurrent stayed 32 while the setting (12 A) held the draw.
+    # Live v1.3.57.1: MaxCurrent stayed 32 while the 12 A limit held the draw.
     baseline = Sample(0, "Charging", True, 31.6, 240.0, 48, 32)
     samples = [Sample(10, "Charging", True, 11.7, 240.0, 12, 32)]
     verdict, reason = tool.judge(12, baseline, samples)
@@ -656,8 +656,9 @@ async def test_samples_print_the_setting_and_max_current(
     await tool.run_override_test(
         _client(session, charger), 16, watch=0.02, interval=0.01, out=lines.append, yes=True
     )
-    assert any("setting=48 A" in line and "MaxCurrent=32 A" in line for line in lines)  # before
-    assert any("setting=16 A" in line and "MaxCurrent=32 A" in line for line in lines)
+    assert any("limit=48 A" in line and "MaxCurrent=32 A" in line for line in lines)  # before
+    assert any("limit=16 A" in line and "MaxCurrent=32 A" in line for line in lines)
+    assert not any("setting=" in line for line in lines)
     assert charger.real_current_limit == 32  # restored, but never above the 32 A ceiling
 
 
@@ -986,3 +987,61 @@ async def test_floor_steps_above_the_chargers_ceiling_are_refused(
     )
     assert result is None
     assert charger.writes == []
+
+
+# --- a reported ceiling under MIN_CURRENT is no ceiling -------------------------------- #
+
+
+@pytest.mark.parametrize("reported", [0, 3])
+async def test_unusable_reported_ceiling_neither_limits_nor_clamps(
+    session: aiohttp.ClientSession, charger: FakeCharger, reported: int
+) -> None:
+    charger.max_hard_current = reported  # nonsense for a charging charger
+    lines: list[str] = []
+    await tool.run_override_test(
+        _client(session, charger),
+        16,
+        watch=0.02,
+        interval=0.01,
+        out=lines.append,
+        yes=True,
+        ceiling=32,
+        restore_window=1,  # fail fast if it ever tries to restore 0
+    )
+    assert [w["attributeValue"] for w in charger.writes] == [16, 48]  # the original, unclamped
+    assert charger.real_current_limit == 48
+
+
+@pytest.mark.parametrize("reported", [0, 3])
+async def test_unusable_reported_ceiling_falls_back_to_32_for_the_range(
+    session: aiohttp.ClientSession, charger: FakeCharger, reported: int
+) -> None:
+    charger.max_hard_current = reported
+    verdict = await tool.run_override_test(
+        _client(session, charger), 33, watch=0.02, interval=0.01, out=lambda _: None, yes=True
+    )
+    assert verdict is None
+    assert charger.writes == []
+
+
+async def test_manual_restore_refuses_above_the_reported_ceiling(
+    session: aiohttp.ClientSession, charger: FakeCharger
+) -> None:
+    lines: list[str] = []
+    code = await tool.run_restore(_client(session, charger), 40, out=lines.append)
+    assert code != 0
+    assert charger.writes == []
+    assert any("40 A" in line and "32 A" in line for line in lines)
+
+    assert await tool.run_restore(_client(session, charger), 32, out=lines.append) == 0
+    assert charger.real_current_limit == 32
+
+
+@pytest.mark.parametrize("has_ceiling", [False, True])
+async def test_manual_restore_without_a_usable_ceiling_allows_up_to_48(
+    session: aiohttp.ClientSession, charger: FakeCharger, has_ceiling: bool
+) -> None:
+    charger.has_max_hard_current = has_ceiling
+    charger.max_hard_current = 0  # unusable when listed
+    assert await tool.run_restore(_client(session, charger), 40, out=lambda _: None) == 0
+    assert charger.real_current_limit == 40
