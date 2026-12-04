@@ -1,0 +1,12 @@
+{
+  "domain": "swtch_switcher",
+  "name": "Swtch-Switcher",
+  "codeowners": ["@DigitalN"],
+  "config_flow": true,
+  "documentation": "https://github.com/DigitalN/Swtch-Switcher",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/DigitalN/Swtch-Switcher/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

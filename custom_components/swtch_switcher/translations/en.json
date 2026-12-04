@@ -1,0 +1,132 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to your Swtch charger",
+        "description": "The charger must be on your home network. Leave the username and password blank to use the charger's factory account, which Swtch-Switcher reads from the charger itself.",
+        "data": {
+          "host": "Host",
+          "username": "Username",
+          "password": "Password"
+        },
+        "data_description": {
+          "host": "IP address or hostname of the charger on your network.",
+          "username": "Only if you changed the charger's local login. Leave blank otherwise.",
+          "password": "Only if you changed the charger's local login. Leave blank otherwise."
+        }
+      },
+      "reconfigure": {
+        "title": "Change the charger's connection",
+        "description": "Use this when the charger got a new address on your network, or to change the login. Leave the username and password blank to use the charger's factory account, which Swtch-Switcher reads from the charger itself.",
+        "data": {
+          "host": "Host",
+          "username": "Username",
+          "password": "Password"
+        },
+        "data_description": {
+          "host": "IP address or hostname of the same charger on your network.",
+          "username": "Only if you changed the charger's local login. Leave blank otherwise.",
+          "password": "Only if you changed the charger's local login. Leave blank otherwise."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach the charger. Check the host and that the charger is powered and on your network.",
+      "invalid_auth": "The charger refused the login. Check the username and password, or leave both blank to use the charger's factory account.",
+      "unsupported": "The charger answered, but not as expected. This can happen after a firmware update changes its local API.",
+      "unknown": "Unexpected error. See the Home Assistant log for details."
+    },
+    "abort": {
+      "already_configured": "This charger is already set up.",
+      "reconfigure_successful": "The charger's connection was updated.",
+      "wrong_charger": "That address belongs to a different charger: its serial number does not match."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Charger options",
+        "data": {
+          "scan_interval": "Polling interval (seconds)",
+          "current_ceiling": "Hardware ceiling (A)"
+        },
+        "data_description": {
+          "scan_interval": "How often Home Assistant reads the charger.",
+          "current_ceiling": "The DIP-switch setting inside the charger. The current limit can never be set above it."
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "charger_link": {
+        "name": "Link"
+      },
+      "swtch_network": {
+        "name": "Swtch network"
+      },
+      "plugged_in": {
+        "name": "Plugged in"
+      }
+    },
+    "number": {
+      "current_limit": {
+        "name": "Current limit"
+      }
+    },
+    "sensor": {
+      "charging_status": {
+        "name": "Charging status"
+      },
+      "current": {
+        "name": "Current"
+      },
+      "voltage": {
+        "name": "Voltage"
+      },
+      "power": {
+        "name": "Power"
+      },
+      "meter_energy": {
+        "name": "Meter energy"
+      },
+      "session_energy": {
+        "name": "Session energy"
+      },
+      "firmware": {
+        "name": "Firmware"
+      },
+      "charging_mode": {
+        "name": "Charging mode"
+      },
+      "link_status": {
+        "name": "Link status",
+        "state": {
+          "connected": "Connected",
+          "auth_failed": "Login refused",
+          "unreachable": "Unreachable",
+          "api_error": "Unexpected answer"
+        }
+      }
+    },
+    "switch": {
+      "pause": {
+        "name": "Pause"
+      }
+    }
+  },
+  "exceptions": {
+    "command_rejected": {
+      "message": "The charger refused the command, so nothing changed. Its current limit may not be writable on this firmware."
+    },
+    "cannot_connect": {
+      "message": "Could not reach the charger at {host}, so the command was not sent. Check that it is powered and on your network."
+    },
+    "invalid_auth": {
+      "message": "The charger refused the login, so the command was not sent. If the Link status sensor stays at \"Login refused\", a firmware update may have changed the login."
+    },
+    "unsupported": {
+      "message": "The charger answered, but not as expected, so the command may not have been applied. This can happen after a firmware update."
+    }
+  }
+}

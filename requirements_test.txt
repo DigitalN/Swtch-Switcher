@@ -1,0 +1,7 @@
+# Test and dev dependencies, pinned so CI and local runs match. Home Assistant
+# (and with it aiohttp and cryptography) comes in through
+# pytest-homeassistant-custom-component, which pins one HA release
+# (0.13.375 -> Home Assistant 2026.10.4, Python 3.14).
+pytest-homeassistant-custom-component==0.13.375
+mypy==2.4.1
+ruff==0.17.6
