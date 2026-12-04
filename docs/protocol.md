@@ -95,7 +95,7 @@ Responses are **not** encrypted.
     "baseModel": "EVL007-C0288",
     "chargingMode": "ocpp",
     "chargingStation": {"firmwareVersion": "v1.3.57.1", "model": "EVL007",
-                         "serialNumber": "JTSE-EVL007-JH5446", "vendorName": "Joint"},
+                         "serialNumber": "JTSE-EVL007-XXXXXX", "vendorName": "Joint"},
     "evses": [{"id": 1, "isOperative": true, "connectors": [{
         "id": 1, "name": "Connector1",
         "availablity": "Charging", "cpStatus": "Charging",
