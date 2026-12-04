@@ -22,6 +22,10 @@ from .models import LoginSettings
 
 # The most JavaScript files fetched in one read of the web UI.
 MAX_SCRIPTS = 32
+# The whole download of one web-UI file may take this long: the real bundle is
+# ~283 KB and garage Wi-Fi can be slow. Connecting and each read are still held
+# to the request timeout, so a stalled transfer fails fast.
+TRANSFER_TIMEOUT = 120.0  # seconds
 
 # A JS string literal in any quote style; group "q" is the quote, "v" the raw body.
 _STR = r"""(?P<q{n}>["'`])(?P<v{n}>(?:\\.|(?!(?P=q{n}))[^\\\n])*)(?P=q{n})"""
@@ -205,7 +209,12 @@ async def _async_get(
     session: aiohttp.ClientSession, url: str, host: str, request_timeout: float
 ) -> tuple[int, str]:
     try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=request_timeout)) as resp:
+        timeout = aiohttp.ClientTimeout(
+            total=max(TRANSFER_TIMEOUT, request_timeout),
+            sock_connect=request_timeout,
+            sock_read=request_timeout,
+        )
+        async with session.get(url, timeout=timeout) as resp:
             body = await resp.read()
             return resp.status, body.decode("utf-8", errors="replace")
     except (TimeoutError, aiohttp.ClientError, OSError) as err:
@@ -222,8 +231,9 @@ async def async_fetch_login_settings(
 
     request_timeout: seconds allowed for each HTTP request.
 
-    Raises ChargerUnreachable on network errors and timeouts, and
-    ChargerProtocolError if the page is not served or carries no key / IV.
+    Raises ChargerUnreachable if the page itself does not come (network error,
+    timeout), and ChargerProtocolError if the page is not served, a script it
+    names does not download, or no key / IV is found.
     """
     base = f"http://{host}/"
     status, page = await _async_get(session, base, host, request_timeout)
@@ -246,7 +256,15 @@ async def async_fetch_login_settings(
         if url in seen or _origin(url) != origin:
             continue
         seen.add(url)
-        status, text = await _async_get(session, url, host, request_timeout)
+        try:
+            status, text = await _async_get(session, url, host, request_timeout)
+        except api.ChargerUnreachable as err:
+            # The charger served the page, so it is reachable: a script that does
+            # not come through is a web-UI problem (and lets the client back off).
+            raise api.ChargerProtocolError(
+                f"Charger at {host} served its web UI page, but a web UI script did not "
+                f"download: {err}"
+            ) from err
         if status != 200:
             continue
         collector.add(text)
