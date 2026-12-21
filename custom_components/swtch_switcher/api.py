@@ -48,6 +48,8 @@ HARDWARE_CEILING_VARIABLE = "MaxHardCurrent"
 
 # The read-only GET endpoints async_get_raw may read.
 RAW_READ_ENDPOINTS = ("GetChargingStationInfo", "GetNetworkInfo")
+# The Wi-Fi entry in GetNetworkInfo's ifaceDetails.
+WIFI_INTERFACE = "wlan0"
 # The cookie the web UI sends the token in (alongside the Bearer header).
 TOKEN_COOKIE = "Portal_TOKEN"
 
@@ -652,4 +654,16 @@ def _parse_network(info: dict[str, Any]) -> NetworkStatus:
         ocpp_online=_bool(
             profile["isOcppOnline"] if "isOcppOnline" in profile else profile.get("is_ocpp_online")
         ),
+        wifi_signal_dbm=_wifi_signal(info.get("ifaceDetails")),
     )
+
+
+def _wifi_signal(interfaces: Any) -> float | None:
+    """The Wi-Fi interface's signal; a real reading is always below 0 dBm."""
+    if not isinstance(interfaces, list):
+        return None
+    for interface in map(_dict, interfaces):
+        if interface.get("name") == WIFI_INTERFACE:
+            dbm = _float(interface.get("dbm"))
+            return dbm if dbm is not None and dbm < 0 else None
+    return None

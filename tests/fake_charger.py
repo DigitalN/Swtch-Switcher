@@ -223,6 +223,9 @@ class FakeCharger:
         self.cs_info_override: dict[str, Any] | None = None  # serve this csInfo verbatim
 
         # --- network (GetNetworkInfo) ------------------------------------- #
+        self.iface_details: Any = [
+            {"name": "wlan0", "ip": "192.0.2.10", "dbm": -60, "isOnline": True}
+        ]
         self.network_profile: dict[str, Any] = {
             "ocppCsmsUrl": "wss://entry.swtchenergy.com",
             "ocppVersion": "OCPP16",
@@ -619,7 +622,7 @@ class FakeCharger:
             "wifi": {"ssid": "home", "passwd": "hunter2-wifi"},
             "eth": {},
             "hotspot": {},
-            "ifaceDetails": [{"name": "wlan0", "ip": "192.0.2.10", "dbm": -60, "isOnline": True}],
+            "ifaceDetails": self.iface_details,
         }
         return web.json_response(_envelope(200, "success", {"info": info}))
 

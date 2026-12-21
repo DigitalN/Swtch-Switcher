@@ -54,12 +54,13 @@ class ChargerStatus:
 
 @dataclass(frozen=True, slots=True)
 class NetworkStatus:
-    """One reading of GET /api/GetNetworkInfo (data.info.profile)."""
+    """One reading of GET /api/GetNetworkInfo (data.info)."""
 
     ocpp_url: str | None  # profile.ocppCsmsUrl, e.g. wss://entry.swtchenergy.com
     ocpp_version: str | None  # profile.ocppVersion, e.g. OCPP16
     security_profile: int | None  # profile.securityProfile
     ocpp_online: bool | None  # profile.isOcppOnline: the charger's link to the Swtch network
+    wifi_signal_dbm: float | None = None  # ifaceDetails wlan0 dbm; None if absent or not negative
 
 
 @dataclass(frozen=True, slots=True)

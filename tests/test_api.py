@@ -157,14 +157,34 @@ async def test_network_read(client: ChargerClient, charger: FakeCharger) -> None
         ocpp_version="OCPP16",
         security_profile=0,
         ocpp_online=True,
+        wifi_signal_dbm=-60.0,
     )
 
 
 async def test_network_parsing_is_tolerant(client: ChargerClient, charger: FakeCharger) -> None:
     charger.network_profile = {"securityProfile": "2", "isOcppOnline": "yes"}
+    charger.iface_details = None
     assert await client.async_get_network() == NetworkStatus(
         ocpp_url=None, ocpp_version=None, security_profile=2, ocpp_online=None
     )
+
+
+@pytest.mark.parametrize(
+    ("interfaces", "expected"),
+    [
+        ([{"name": "eth0", "dbm": -10}, {"name": "wlan0", "dbm": "-71"}], -71.0),
+        ([{"name": "wlan0", "dbm": 0}], None),  # no real reading is 0 dBm
+        ([{"name": "wlan0"}], None),
+        ([{"name": "eth0", "dbm": -10}], None),
+        (["wlan0"], None),
+        ({}, None),
+    ],
+)
+async def test_wifi_signal_is_read_from_the_wifi_interface(
+    client: ChargerClient, charger: FakeCharger, interfaces: object, expected: float | None
+) -> None:
+    charger.iface_details = interfaces
+    assert (await client.async_get_network()).wifi_signal_dbm == expected
 
 
 # --- connector variables -------------------------------------------------------- #
