@@ -5,3 +5,8 @@
 pytest-homeassistant-custom-component==0.13.375
 mypy==2.4.1
 ruff==0.17.6
+# That plugin's fixtures patch recover_adapter in both of these but pin neither,
+# and habluetooth 10.0.1 no longer has it, so every test failed. Keep them at the
+# versions in that Home Assistant release's package_constraints.txt.
+habluetooth==7.1.2
+bluetooth-auto-recovery==1.6.4
