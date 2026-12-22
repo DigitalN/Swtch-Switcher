@@ -37,7 +37,7 @@ def charger() -> Iterator[FakeCharger]:
         ("sensor.swtch_charger_meter_energy", "2982.66", "kWh", "energy", "total_increasing"),
         ("sensor.swtch_charger_firmware", "v1.3.57.1", None, None, None),
         ("sensor.swtch_charger_charging_mode", "ocpp", None, None, None),
-        ("sensor.swtch_charger_wi_fi_signal", "-60.0", "dBm", "signal_strength", "measurement"),
+        ("sensor.swtch_charger_wi_fi_signal", "-60", "dBm", "signal_strength", "measurement"),
     ],
 )
 async def test_sensors_read_from_the_charger(

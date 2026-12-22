@@ -658,12 +658,12 @@ def _parse_network(info: dict[str, Any]) -> NetworkStatus:
     )
 
 
-def _wifi_signal(interfaces: Any) -> float | None:
+def _wifi_signal(interfaces: Any) -> int | None:
     """The Wi-Fi interface's signal; a real reading is always below 0 dBm."""
     if not isinstance(interfaces, list):
         return None
     for interface in map(_dict, interfaces):
         if interface.get("name") == WIFI_INTERFACE:
             dbm = _float(interface.get("dbm"))
-            return dbm if dbm is not None and dbm < 0 else None
+            return round(dbm) if dbm is not None and dbm < 0 else None
     return None
