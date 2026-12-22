@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 from homeassistant.components.sensor import ATTR_LAST_RESET, ATTR_OPTIONS, ATTR_STATE_CLASS
+from homeassistant.config_entries import RELOAD_AFTER_UPDATE_DELAY
 from homeassistant.const import (
     ATTR_DEVICE_CLASS,
     ATTR_UNIT_OF_MEASUREMENT,
@@ -37,7 +38,6 @@ def charger() -> Iterator[FakeCharger]:
         ("sensor.swtch_charger_meter_energy", "2982.66", "kWh", "energy", "total_increasing"),
         ("sensor.swtch_charger_firmware", "v1.3.57.1", None, None, None),
         ("sensor.swtch_charger_charging_mode", "ocpp", None, None, None),
-        ("sensor.swtch_charger_wi_fi_signal", "-60", "dBm", "signal_strength", "measurement"),
     ],
 )
 async def test_sensors_read_from_the_charger(
@@ -71,6 +71,27 @@ async def test_firmware_charging_mode_and_wifi_signal_are_diagnostic(
         entry = entity_registry.async_get(entity_id)
         assert entry is not None
         assert entry.entity_category is EntityCategory.DIAGNOSTIC
+
+
+async def test_wifi_signal_is_off_until_the_owner_enables_it(
+    hass: HomeAssistant, charger: FakeCharger, entity_registry: er.EntityRegistry
+) -> None:
+    wifi_signal = "sensor.swtch_charger_wi_fi_signal"
+    await setup_entry(hass)
+    entry = entity_registry.async_get(wifi_signal)
+    assert entry is not None
+    assert entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+    assert hass.states.get(wifi_signal) is None
+
+    entity_registry.async_update_entity(wifi_signal, disabled_by=None)
+    # Home Assistant reloads the integration this long after an entity is enabled.
+    await next_poll(hass, RELOAD_AFTER_UPDATE_DELAY)
+
+    sensor = hass.states.get(wifi_signal)
+    assert sensor.state == "-60"
+    assert sensor.attributes[ATTR_UNIT_OF_MEASUREMENT] == "dBm"
+    assert sensor.attributes[ATTR_DEVICE_CLASS] == "signal_strength"
+    assert sensor.attributes[ATTR_STATE_CLASS] == "measurement"
 
 
 async def test_charging_status_falls_back_to_availability(

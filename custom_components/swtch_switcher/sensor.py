@@ -95,6 +95,8 @@ SENSORS: tuple[SwtchSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
         entity_category=EntityCategory.DIAGNOSTIC,
+        # It changes often and only matters when the link is poor: the owner opts in.
+        entity_registry_enabled_default=False,
         value_fn=lambda data: data.network.wifi_signal_dbm,
     ),
 )
