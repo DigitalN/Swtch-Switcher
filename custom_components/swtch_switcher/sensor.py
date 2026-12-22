@@ -16,6 +16,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import (
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
     EntityCategory,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
@@ -87,6 +88,14 @@ SENSORS: tuple[SwtchSensorDescription, ...] = (
         # authorises sessions, which puts the rewards at risk.
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda data: data.status.charging_mode,
+    ),
+    SwtchSensorDescription(
+        key="wifi_signal",
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda data: data.network.wifi_signal_dbm,
     ),
 )
 

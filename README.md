@@ -46,6 +46,7 @@ firmware v1.3.57.1)
   your rewards paying.
 - **Charging mode**: should always read `ocpp`. Anything else means the charger has
   left the Swtch network's control.
+- **Wi-Fi signal**: how well the charger hears your Wi-Fi, in dBm.
 
 Schedules, time-of-use and solar charging are yours to build in Home Assistant on
 top of these.

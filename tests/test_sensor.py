@@ -37,6 +37,7 @@ def charger() -> Iterator[FakeCharger]:
         ("sensor.swtch_charger_meter_energy", "2982.66", "kWh", "energy", "total_increasing"),
         ("sensor.swtch_charger_firmware", "v1.3.57.1", None, None, None),
         ("sensor.swtch_charger_charging_mode", "ocpp", None, None, None),
+        ("sensor.swtch_charger_wi_fi_signal", "-60", "dBm", "signal_strength", "measurement"),
     ],
 )
 async def test_sensors_read_from_the_charger(
@@ -57,12 +58,16 @@ async def test_sensors_read_from_the_charger(
     assert sensor.attributes.get(ATTR_STATE_CLASS) == state_class
 
 
-async def test_firmware_and_charging_mode_are_diagnostic(
+async def test_firmware_charging_mode_and_wifi_signal_are_diagnostic(
     hass: HomeAssistant, charger: FakeCharger, entity_registry: er.EntityRegistry
 ) -> None:
     await setup_entry(hass)
 
-    for entity_id in ("sensor.swtch_charger_firmware", "sensor.swtch_charger_charging_mode"):
+    for entity_id in (
+        "sensor.swtch_charger_firmware",
+        "sensor.swtch_charger_charging_mode",
+        "sensor.swtch_charger_wi_fi_signal",
+    ):
         entry = entity_registry.async_get(entity_id)
         assert entry is not None
         assert entry.entity_category is EntityCategory.DIAGNOSTIC

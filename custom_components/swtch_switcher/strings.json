@@ -97,6 +97,9 @@
       "charging_mode": {
         "name": "Charging mode"
       },
+      "wifi_signal": {
+        "name": "Wi-Fi signal"
+      },
       "link_status": {
         "name": "Link status",
         "state": {
