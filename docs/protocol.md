@@ -12,8 +12,8 @@ Each fact is tagged with where it came from:
 - **[L]** seen in a live reply from the owner's charger on 2026-12-04, read
   through the web page's own logged-in session (`GetChargingStationInfo`,
   `GetNetworkInfo`);
-- **[R]** reported by other owners of these chargers during the design
-  research — unverified on this unit;
+- **[R]** reported by other owners of these chargers — unverified on this
+  unit;
 - **Inference** or **Unknown** — not established; the prototype run
   (`tools/prototype_override.py`) is designed to settle these.
 
@@ -108,9 +108,11 @@ Responses are **not** encrypted.
   (the web UI reads it too [F]). Status values seen live: `Charging`,
   `SuspendedEVSE` (the charger has stopped offering current, e.g. a limit
   below 6 A) and `SuspendedEV` (offering current, the car not yet taking it);
-  others are **Unknown** (the UI has no list of them). No
-  power or session-energy field exists: power is `voltage × current` (single
-  phase) and session energy must be derived from `Meter`.
+  [R] `SuspendedEV` also once a plugged-in car has finished charging, and
+  `Available` with no car plugged in. Others are **Unknown** (the UI has no list
+  of them). No power or session-energy field exists: power is
+  `voltage × current` (single phase) and session energy must be derived from
+  `Meter`.
 
   - `Meter` is the lifetime energy register. Its unit, **0.1 Wh**, is [R] and
     **Inference**: 29826600.00 then reads 2,983 kWh, which fits a home charger
@@ -121,16 +123,18 @@ Responses are **not** encrypted.
   - `isOccupied` is read as "a car is plugged in". [L] It stayed true through
     minutes of `SuspendedEVSE` with no current flowing, so it does not mean
     "charging"; [F] the web UI only uses it to refuse a firmware update or
-    factory reset with "Charging in progress". That it turns false on unplug
-    is **Inference** (not yet seen).
+    factory reset with "Charging in progress". [R] It turns false on unplug
+    (seen on an EVL007 with firmware v1.3.57.1, in `ocpp` mode).
 - `GET /api/GetNetworkInfo` [F: endpoint; L: reply] → `data.info.profile` =
   `{"ocppCsmsUrl": "wss://entry.swtchenergy.com", "ocppVersion": "OCPP16",
   "securityProfile": 0, "isOcppOnline": true}`, plus `wifi` (which includes
   the Wi-Fi password in clear — never log or show it), `eth`, `hotspot` and
-  `ifaceDetails` (per interface: `name`, `ip`, `dbm`, `isOnline`, ...). The
-  live reply spells the Swtch-link flag `isOcppOnline`; the web UI's own code
-  reads `is_ocpp_online` [F], which looks like a bug in the page. The client
-  accepts either.
+  `ifaceDetails` (per interface: `name`, `ip`, `dbm`, `isOnline`, ...).
+  [R] The Wi-Fi interface is `wlan0`, and its `dbm` is the signal in whole
+  dBm, e.g. -54; the client treats a value of 0 or more as no reading.
+  [L] The live reply spells the Swtch-link flag `isOcppOnline`; the web UI's
+  own code reads `is_ocpp_online` [F], which looks like a bug in the page. The
+  client accepts either.
 - `POST /api/ListComponents` [F] with `{"name": "connector", "evse": {"connectorId": 1, "id": 1}}`
   → `data.components[0].variables` = a list of variables, each with at least
   `name`, `value`, `mutability` (`"ReadOnly"` or writable) and `attrType`.
