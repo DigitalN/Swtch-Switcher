@@ -35,9 +35,7 @@ firmware v1.3.57.1)
 - **Charging status, current, voltage and power**, live.
 - **Session energy** since the car was plugged in, and **meter energy**, the
   charger's lifetime total.
-- **Plugged in**: whether a car is connected. It hasn't yet been seen to clear when
-  you unplug; please [open an issue](https://github.com/DigitalN/Swtch-Switcher/issues)
-  if it doesn't.
+- **Plugged in**: whether a car is connected.
 
 **Health**, worth an alert
 
